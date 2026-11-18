@@ -82,14 +82,19 @@ class WorkBuddyNodeSession(PublicSfeSession):
             if value['method'] == 'account/updated':
                 self._accept_account(payload)
             else:
-                self._check_product(payload)
+                # The pinned Harness schema defines product/updated as a
+                # complete, secret-free snapshot. During startup it can carry
+                # a newer committed Product than the earlier product/read;
+                # validate and adopt that snapshot before readiness. Once
+                # ready, the base session still fences any Product update.
+                self._check_product(payload, accept_revision_change=True)
             return ()
         return super()._incoming(value)
 
-    def _check_product(self, value):
+    def _check_product(self, value, *, accept_revision_change=False):
         check(product(value, version=self._product_version))
         revision = value['generation'], value['revision']
-        check(self._product_revision is None or revision == self._product_revision)
+        check(self._product_revision is None or revision == self._product_revision or accept_revision_change)
         self._product_revision = revision
 
     def _accept_account(self, value):

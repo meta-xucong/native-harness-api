@@ -76,6 +76,29 @@ class WorkBuddyNodeSessionTests(unittest.TestCase):
         response(peer, status, {'authenticated': True})
         self.assertTrue(peer.ready)
 
+    def test_startup_product_update_adopts_new_official_snapshot(self):
+        peer, read_product = self.start(expected_account_digest=None, capture_account=True)
+        initial = self.workbuddy_product(generation=2, revision='synthetic-initial')
+        read_account, = unpack(response(peer, read_product, initial))
+        latest = self.workbuddy_product(generation=3, revision='synthetic-updated',
+                                        productFeatures={'syntheticFeature': True})
+        self.assertEqual(self.notify(peer, 'product/updated', latest), [])
+        status, = unpack(response(peer, read_account, identity()))
+        response(peer, status, {'authenticated': True})
+        self.assertTrue(peer.ready)
+        self.assertEqual(peer._product_revision, (3, 'synthetic-updated'))
+
+    def test_product_update_after_readiness_still_fences_session(self):
+        peer, read_product = self.start(expected_account_digest=None, capture_account=True)
+        read_account, = unpack(response(peer, read_product, self.workbuddy_product(
+            generation=2, revision='synthetic-initial')))
+        status, = unpack(response(peer, read_account, identity()))
+        response(peer, status, {'authenticated': True})
+        latest = self.workbuddy_product(generation=3, revision='synthetic-updated')
+        self.assertEqual(self.notify(peer, 'product/updated', latest), [])
+        self.assertFalse(peer.ready)
+        self.assertEqual(peer.failure_code, 'evidence_changed')
+
     def test_not_ready_rpc_error_keeps_only_official_safe_category(self):
         expected = account_identity_digest(identity()['account'])
         peer, product_req = self.start(expected_account_digest=expected)
