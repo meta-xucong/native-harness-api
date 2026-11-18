@@ -99,6 +99,16 @@ class WorkBuddyNodeSessionTests(unittest.TestCase):
             'rpc_error_detail': 'other'})
         self.assertNotIn('PRIVATE', str(peer.evidence()))
 
+    def test_not_ready_classifier_covers_fixed_official_error_messages(self):
+        for message, expected in WorkBuddyNodeSession._NOT_READY_ERRORS.items():
+            with self.subTest(expected=expected):
+                self.assertEqual(WorkBuddyNodeSession._rpc_error_detail(
+                    WorkBuddyNodeSession.__new__(WorkBuddyNodeSession), -32002, message), expected)
+        self.assertEqual(WorkBuddyNodeSession._rpc_error_detail(
+            WorkBuddyNodeSession.__new__(WorkBuddyNodeSession), -32002, 'PRIVATE'), 'other')
+        self.assertIsNone(WorkBuddyNodeSession._rpc_error_detail(
+            WorkBuddyNodeSession.__new__(WorkBuddyNodeSession), -32603, 'Server not initialized'))
+
     def test_anonymous_product_and_changed_account_cannot_admit_session(self):
         expected = account_identity_digest(identity()['account'])
         for invalid in ('anonymous', 'different_account', 'auth_status_false', 'auth_status_invalid'):

@@ -32,7 +32,10 @@ _RPC_ERROR_DETAILS = ('server_not_initialized', 'workspace_product_changed',
                       'product_lifecycle_unavailable', 'product_projection_unavailable',
                       'managed_product_not_ready', 'product_provision_required',
                       'external_product_provision_unavailable', 'product_provision_in_progress',
-                      'product_provision_reservation_stale', 'other')
+                      'product_provision_reservation_stale', 'acp_agent_profile_not_initialized',
+                      'private_acp_state_not_ready', 'session_boundary_not_ready',
+                      'session_mcp_state_not_ready', 'subagent_state_not_ready',
+                      'host_operation_outcome_unknown', 'other')
 _PROMPT_ACK_FIELDS = ('messageId', '_meta', '_meta.' + REQUEST_ID)
 _SESSION_UPDATE_TYPES = ('agent_message', 'agent_message_chunk', 'agent_thought', 'agent_thought_chunk',
                          'available_commands_update', 'config_option_update', 'notice', 'plan_update',
