@@ -12,7 +12,15 @@
 
 恢复沿用该目录内由 WorkBuddy 保存的登录，官方组件可能续期并写回状态。此前登录未确认的 profile 会在本机终端显示恢复到的账号，再由你确认。成功后可用 `Client.cmd models --profile "<原绝对路径>"` 查看目录。这一步只创建和关闭一个空会话。
 
-恢复会持有原 profile 锁。只允许已确认或原登录结果未知的 profile；处于执行、进程清理未知或上次恢复中断的 profile 需保留现场。若结果提示清理未确认，保留窗口。
+若 profile 因执行中断处于 `execution_unknown`，仅当本地已有目标配置含有该 profile 的冻结 binding 时，才能用该 binding 指纹无扫码核对当前账号：
+
+```powershell
+.\Client.cmd recover --profile "<原绝对路径>" --known-target-config "<已有 windows-node.json 绝对路径>"
+```
+
+此操作只读取官方账号和 Product 状态，不建立 session、不选择模型、不发 prompt，也不查询或释放旧任务；匹配失败时 profile 继续保持未知。原账本和 journal 必须原样保留。普通 `unknown_retained` 登录恢复仍由你在终端确认账号。
+
+恢复会持有原 profile 锁。进程清理未知或上次恢复中断的 profile 需保留现场。若结果提示清理未确认，保留窗口。
 
 已有部署可执行 `Client.cmd start --config "<原 windows-node.json>"`，对原 journal 做一轮恢复。该命令可向原 Bridge 回传已有结果，不取新任务。请保留原 source、ledger、owner、data_dir 和部署身份，避免同时启动第二个 Native Node。
 
@@ -23,6 +31,8 @@
 外层帧诊断分为 `invalid_utf8`、`invalid_json`、`invalid_frame_structure` 和 `invalid_jsonrpc_version`，仅保存类别。历史 `invalid_frame` 记录继续保留。
 
 新任务需要由 `Client.cmd models --profile "<原路径>" --target-model "<实际 ID>" --public-alias "workbuddy-..."` 导出的 v2 target。它会产生新的 binding。使用原部署身份及 data_dir 生成匹配的隔离部署配置，并保持准入关闭。获得账号、模型、prompt 和费用许可后，才可显式启动 `Client.cmd node --config "<隔离环境的 windows-node.json>"` 并提交实际模型请求。Ctrl+C 可停止本地 Node 观察。
+
+目录读取若未获得模型目录，但官方账号/Product 回读与本机进程清理已确认，只报告目录不可用并保留已确认的账号状态；不会把空目录当成成功或重复请求。账号/Product 或进程清理无法确认时仍隔离 profile。
 
 Windows Named Pipe 可由 `Client.cmd models --named-pipe --profile "<原路径>"` 显式选择。与 `--target-model` 和 `--public-alias` 搭配时，导出使用 `workbuddy.public-node.pipe.v1` 的 target。该 target 用固定版腾讯 `createClient()` 通过本机命名管道连接受管官方 Harness，按官方示例使用一次性的管道 bearer。它沿用原 profile 认证和现有状态机。连接丢失保留未确认状态，无自动重连重发。旧 target 继续按原配方执行，已受理任务继续从原 journal 只读恢复。
 

@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 import public_harness_models as models
@@ -77,6 +77,26 @@ class ModelTests(unittest.TestCase):
             r=models.discover_models({k:root/k for k in ('executable','host_node','product_config')},profile,transport=Transport(),timeout=2,cleanup_timeout=.5)
             self.assertFalse(r['success']);self.assertEqual(profile.records,['begin','quarantine']);self.assertFalse(profile.closed)
             self.assertEqual(len(models.RETAINED),before+1);models.RETAINED.pop()
+
+    def test_failed_catalog_with_verified_account_and_cleanup_restores_profile(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);(root/'workspace').mkdir();profile=Profile(root)
+            engine=Mock()
+            engine.discover.return_value={'success':False,'catalog':None,'cleanup_confirmed':True,
+                'natural_exit_zero':False,'session_closed':False,'prompt_sent':False,'model_selected':False,
+                'real_model_ready':False,'account_verified':True,'auth_status_verified':True}
+            assets={'adapter_id':'synthetic','host_node':root/'node.exe'}
+            with patch.object(models,'ModelsOwnedSession',return_value=engine), \
+                    patch.object(models,'workbuddy_command',return_value=['synthetic.exe']):
+                result=models.discover_models(assets,profile)
+            self.assertFalse(result['success'])
+            self.assertFalse(result['prompt_sent'])
+            self.assertTrue(result['account_verified'])
+            self.assertTrue(result['auth_status_verified'])
+            self.assertTrue(result['profile_restored'])
+            self.assertTrue(result['profile_closed'])
+            self.assertEqual(profile.records,['begin',True])
+            self.assertTrue(profile.closed)
 
     def test_unconfirmed_profile_never_starts_and_releases_unstarted_lock(self):
         with tempfile.TemporaryDirectory() as td:

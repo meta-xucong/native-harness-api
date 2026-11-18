@@ -1,9 +1,14 @@
 """Node startup must prove the account-bound Product commit before any new session."""
+import json
+import tempfile
 import unittest
+from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from native_harness_api.public_sfe_session import account_identity_digest
+from native_harness_api.harness_registry import binding_for, make_recipe
 from native_harness_api.workbuddy_node_assets import ADAPTER_ID, HOST_ARGS, LEGACY_ADAPTER_ID, NODE_RELEASES, PIPE_ADAPTER_ID
 from native_harness_api.workbuddy_node_session import WorkBuddyNodeSession
 import public_harness_recover as recovery
@@ -13,6 +18,26 @@ from test_public_sfe_session import wire, unpack, response, initialize, product,
 
 
 class WorkBuddyNodeSessionTests(unittest.TestCase):
+    def test_cli_reports_profile_reconciliation_as_success_without_claiming_task_release(self):
+        class TTY(StringIO):
+            def isatty(self):
+                return True
+
+        stdout, stdin, stderr = TTY(), TTY(), TTY()
+        profile = Mock(state='execution_unknown', root=Path(r'C:\Profiles\workbuddy-managed-test'))
+        with patch.object(recovery.sys, 'stdin', stdin), patch.object(recovery.sys, 'stdout', stdout), \
+             patch.object(recovery.sys, 'stderr', stderr), \
+             patch.object(recovery, 'verify_node_runtime_assets', return_value={}), \
+             patch.object(recovery, 'open_profile', return_value=profile), \
+             patch.object(recovery, 'known_account_fingerprint', return_value='a' * 64), \
+             patch.object(recovery, 'recover', return_value='PROFILE_RECONCILED_TASK_UNCHANGED') as recover_call, \
+             patch.object(recovery, 'hold_retained'):
+            result = recovery.main('synthetic-assets', [
+                '--profile', str(profile.root), '--known-target-config', 'synthetic-targets.json'])
+        self.assertEqual(result, 0)
+        self.assertIn('旧任务、账本和 journal 未核验、未释放', stdout.getvalue())
+        self.assertEqual(recover_call.call_args.kwargs['expected_account_fingerprint'], 'a' * 64)
+
     def start(self, **kwargs):
         peer = WorkBuddyNodeSession(deadline=100, clock=lambda: 0, **kwargs)
         messages = unpack(response(peer, unpack(peer.start())[0], initialize()))
@@ -81,6 +106,63 @@ class WorkBuddyNodeSessionTests(unittest.TestCase):
                 profile.finish_recovery.assert_called_once_with(None)
                 profile.close.assert_called_once()
                 confirm.assert_not_called()
+
+    def test_execution_unknown_reconciliation_matches_frozen_target_without_prompt(self):
+        profile = Mock(state='execution_unknown', root=Path(r'C:\Profiles\workbuddy-managed-test'),
+                       expected_account_digest=None)
+        profile.environment.return_value = {}
+        engine = Mock(_attempted=True, protocol=SimpleNamespace(ready=True, restored_digest='a' * 64))
+        engine.run.return_value = {'fault':None, 'cleanup_confirmed':True,
+            'cleanup':dict.fromkeys(('host_exited','owned_job_empty','handles_closed','cleanup_complete','io_threads_stopped'), True)}
+        assets = {'adapter_id':ADAPTER_ID, 'host_node':'node.exe', 'launcher':'launcher.mjs',
+                  'product_config':'product.json', 'product_version':'5.11.3'}
+        confirm = Mock()
+        with patch.object(recovery, 'WorkBuddyRecoverySession', return_value=engine), \
+             patch.object(recovery, 'workbuddy_command', return_value=['synthetic.exe']):
+            result = recovery.recover(assets, profile, confirm, expected_account_fingerprint='a' * 64)
+        self.assertEqual(result, 'PROFILE_RECONCILED_TASK_UNCHANGED')
+        profile.begin_recovery.assert_called_once_with(allow_execution_unknown=True)
+        profile.finish_recovery.assert_called_once_with('a' * 64)
+        confirm.assert_not_called()
+        self.assertIsNone(engine.run.call_args.kwargs['model_id'])
+        self.assertIsNone(engine.run.call_args.kwargs['prompt'])
+        profile.close.assert_called_once()
+
+    def test_execution_unknown_reconciliation_mismatch_keeps_profile_unknown(self):
+        profile = Mock(state='execution_unknown', root=Path(r'C:\Profiles\workbuddy-managed-test'),
+                       expected_account_digest=None)
+        profile.environment.return_value = {}
+        engine = Mock(_attempted=True, protocol=SimpleNamespace(ready=True, restored_digest='b' * 64))
+        engine.run.return_value = {'fault':None, 'cleanup_confirmed':True,
+            'cleanup':dict.fromkeys(('host_exited','owned_job_empty','handles_closed','cleanup_complete','io_threads_stopped'), True)}
+        assets = {'adapter_id':ADAPTER_ID, 'host_node':'node.exe', 'launcher':'launcher.mjs',
+                  'product_config':'product.json', 'product_version':'5.11.3'}
+        with patch.object(recovery, 'WorkBuddyRecoverySession', return_value=engine), \
+             patch.object(recovery, 'workbuddy_command', return_value=['synthetic.exe']):
+            result = recovery.recover(assets, profile, Mock(), expected_account_fingerprint='a' * 64)
+        self.assertEqual(result, 'ACCOUNT_NOT_CONFIRMED')
+        profile.finish_recovery.assert_called_once_with(None)
+        profile.close.assert_called_once()
+
+    def test_execution_unknown_reconciliation_requires_frozen_binding(self):
+        profile = Mock(state='execution_unknown', root=Path(r'C:\Profiles\workbuddy-managed-test'))
+        with patch.object(recovery, 'WorkBuddyRecoverySession') as engine:
+            self.assertEqual(recovery.recover({}, profile, Mock()), 'PROFILE_STATE_REFUSED')
+        engine.assert_not_called()
+        profile.close.assert_called_once()
+
+    def test_known_fingerprint_requires_exact_frozen_profile_target(self):
+        digest = 'a' * 64
+        root = r'C:\Profiles\workbuddy-managed-test'
+        recipe = make_recipe(adapter_id=ADAPTER_ID, profile_path=root, profile_id='workbuddy-managed-test',
+                             account_fingerprint=digest, native_model='deepseek-v4.1-flash',
+                             public_alias='workbuddy-deepseek-v4-1-flash')
+        target = {'recipe':recipe, 'binding':binding_for(recipe).wire(), 'assets_root':r'C:\Native\assets'}
+        with tempfile.TemporaryDirectory() as td:
+            config = Path(td) / 'windows-node.json'
+            config.write_text(json.dumps({'targets':[target]}), encoding='utf-8')
+            self.assertEqual(recovery.known_account_fingerprint(config, root), digest)
+            self.assertIsNone(recovery.known_account_fingerprint(config, root + r'\other'))
 
     def test_interrupted_owned_run_returns_cleanup_facts(self):
         from native_harness_api.workbuddy_node_session import WorkBuddyRecoverySession

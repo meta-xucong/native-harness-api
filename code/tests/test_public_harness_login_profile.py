@@ -102,6 +102,30 @@ class ProfileFixtureTests(unittest.TestCase):
             with self.assertRaises(storage.ProfileError):
                 reopened.finish_recovery('a' * 64)
 
+    def test_execution_unknown_recovery_requires_explicit_opt_in_and_preserves_uncertainty(self):
+        with storage.create_profile(self.parent) as profile:
+            profile.record('login_started')
+            profile.record('authenticated_confirmed', 'a' * 64)
+            profile.begin_execution()
+            profile.finish_execution(cleanup_confirmed=False)
+            self.assertEqual(profile.state, 'execution_unknown')
+            with self.assertRaises(storage.ProfileError):
+                profile.begin_recovery()
+            profile.begin_recovery(allow_execution_unknown=True)
+            profile.finish_recovery(None)
+            self.assertEqual(profile.state, 'execution_unknown')
+
+    def test_execution_unknown_recovery_restores_only_confirmed_fingerprint(self):
+        with storage.create_profile(self.parent) as profile:
+            profile.record('login_started')
+            profile.record('authenticated_confirmed', 'a' * 64)
+            profile.begin_execution()
+            profile.finish_execution(cleanup_confirmed=False)
+            profile.begin_recovery(allow_execution_unknown=True)
+            profile.finish_recovery('b' * 64)
+            self.assertEqual(profile.state, 'authenticated_confirmed')
+            self.assertEqual(profile.expected_account_digest, 'b' * 64)
+
     def test_bad_digest_and_manifest_claims_are_rejected(self):
         with storage.create_profile(self.parent) as profile:
             profile.record('login_started')

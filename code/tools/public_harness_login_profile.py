@@ -483,6 +483,7 @@ class ManagedProfile:
         self._closed = False
         self._execution_owner = False
         self._recovery_owner = False
+        self._recovery_origin = None
 
     @property
     def state(self):
@@ -579,8 +580,11 @@ class ManagedProfile:
         self._execution_owner = False
 
     @_api
-    def begin_recovery(self):
-        require(self.policy == WORKBUDDY_POLICY and self.state == 'unknown_retained')
+    def begin_recovery(self, *, allow_execution_unknown=False):
+        allowed = (self.state == 'unknown_retained' or
+                   allow_execution_unknown is True and self.state == 'execution_unknown')
+        require(self.policy == WORKBUDDY_POLICY and allowed)
+        self._recovery_origin = self.state
         self._replace('recovery_started', None)
         self._recovery_owner = True
 
@@ -588,9 +592,11 @@ class ManagedProfile:
     def finish_recovery(self, confirmed_account_digest):
         """Caller has observed owned cleanup and either confirmed identity or declined."""
         require(self._recovery_owner and self.state == 'recovery_started')
-        self._replace('authenticated_confirmed' if confirmed_account_digest is not None else 'unknown_retained',
+        unresolved = self._recovery_origin or 'unknown_retained'
+        self._replace('authenticated_confirmed' if confirmed_account_digest is not None else unresolved,
                       confirmed_account_digest)
         self._recovery_owner = False
+        self._recovery_origin = None
 
     @_api
     def quarantine(self):

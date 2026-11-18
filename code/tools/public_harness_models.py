@@ -23,7 +23,8 @@ RETAINED = []
 EXPLAIN = ('Reads the native model choices for an already confirmed retained CN WorkBuddy profile. '
            'Creates and closes ONE empty native session, which can perform native configuration/network work. '
            'No prompt, model selection, tool approval, login, logout or credential import is sent. '
-           'Failures quarantine the profile rather than retry. Model IDs are displayed only after verified cleanup; no binding is saved.')
+           'No catalog is saved on failure; profile reuse requires verified account/Product and owned cleanup. '
+           'Model IDs are displayed only after verified cleanup; no binding is saved.')
 
 
 def require(ok):
@@ -118,11 +119,13 @@ class ModelsOwnedSession(PublicSfeOwnedSession):
         coordinator = self.protocol.coordinator
         ok = (self.catalog is not None and not self.fault and not self.protocol.failure_code and not coordinator.fault
               and not coordinator.prompt_intent_issued and coordinator.close_acknowledged and result['cleanup_confirmed'])
+        protocol_evidence = self.protocol.evidence()
         # Do not expose generic session evidence, server content or account data.
         return {'schema_version':1, 'success':ok, 'catalog':self.catalog if ok else None,
                 'cleanup_confirmed':result['cleanup_confirmed'], 'natural_exit_zero':result['natural_exit_zero'],
                 'session_closed':coordinator.close_acknowledged, 'prompt_sent':False, 'model_selected':False,
-                'real_model_ready':False}
+                'real_model_ready':False, 'account_verified':protocol_evidence.get('account_verified') is True,
+                'auth_status_verified':protocol_evidence.get('protocol_ready') is True}
 
 
 def discover_models(assets, profile, *, transport=None, timeout=60, cleanup_timeout=10):
@@ -131,8 +134,10 @@ def discover_models(assets, profile, *, transport=None, timeout=60, cleanup_time
     engine = ModelsOwnedSession(transport or SupervisedACPTransport(), node_runtime=node_runtime,
                                 product_version=assets['product_version'] if node_runtime else '5.9.3')
     result = {'schema_version':1,'success':False,'catalog':None,'cleanup_confirmed':False,
-              'profile_closed':False,'profile_restored':False,'prompt_sent':False,'model_selected':False,'real_model_ready':False}
+              'profile_closed':False,'profile_restored':False,'prompt_sent':False,'model_selected':False,
+              'real_model_ready':False,'account_verified':False,'auth_status_verified':False}
     began = False
+    execution_finished = False
     try:
         require(profile.state == 'authenticated_confirmed' and profile.verify() is True)
         digest = profile.expected_account_digest
@@ -146,13 +151,24 @@ def discover_models(assets, profile, *, transport=None, timeout=60, cleanup_time
                                      timeout=timeout,cleanup_timeout=cleanup_timeout))
         require(result['success'] and result['cleanup_confirmed'] and profile.verify() is True)
         profile.finish_execution(cleanup_confirmed=True)
+        execution_finished = True
         require(profile.verify() is True)
         result['profile_restored'] = True
         profile.close(); result['profile_closed'] = True
     except BaseException:
         result['success'] = False; result['catalog'] = None
         try:
-            if began: profile.quarantine()
+            safe_profile_restore = (began and not execution_finished and result['cleanup_confirmed'] is True
+                                    and result['account_verified'] is True
+                                    and result['auth_status_verified'] is True
+                                    and result['prompt_sent'] is False)
+            if safe_profile_restore:
+                profile.finish_execution(cleanup_confirmed=True)
+                execution_finished = True
+                require(profile.verify() is True)
+                result['profile_restored'] = True
+            elif began:
+                profile.quarantine()
         except BaseException: pass
         # Only close the lock after independently confirmed process and IO cleanup.
         if not began and not engine._attempted:
@@ -160,7 +176,11 @@ def discover_models(assets, profile, *, transport=None, timeout=60, cleanup_time
             except BaseException: pass
         if result['cleanup_confirmed']:
             try:
-                require(profile.verify() is True and profile.state in ('unknown_retained','execution_unknown') and profile.expected_account_digest is None)
+                if result['profile_restored']:
+                    require(profile.verify() is True and profile.state == 'authenticated_confirmed')
+                else:
+                    require(profile.verify() is True and profile.state in ('unknown_retained','execution_unknown')
+                            and profile.expected_account_digest is None)
                 profile.close(); result['profile_closed'] = True
             except BaseException: pass
         if not result['profile_closed']: RETAINED.append((engine,profile))
