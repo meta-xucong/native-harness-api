@@ -121,7 +121,7 @@ class PublicSfeOwnedTests(unittest.TestCase):
 
     def test_workbuddy_node_retains_pre_prompt_step_after_timeout_and_cleanup(self):
         for mode, step, opened, closed in (
-                ('node_product_timeout', 'product/updated', False, False),
+                ('node_product_timeout', 'product/read', False, False),
                 ('node_session_timeout', 'session/new', True, False),
                 ('node_model_timeout', 'session/set_config_option', True, True)):
             with self.subTest(step=step):

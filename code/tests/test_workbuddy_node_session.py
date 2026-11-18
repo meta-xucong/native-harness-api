@@ -39,53 +39,73 @@ class WorkBuddyNodeSessionTests(unittest.TestCase):
         self.assertEqual(recover_call.call_args.kwargs['expected_account_fingerprint'], 'a' * 64)
 
     def start(self, **kwargs):
+        kwargs.setdefault('product_version', '5.11.3')
         peer = WorkBuddyNodeSession(deadline=100, clock=lambda: 0, **kwargs)
         messages = unpack(response(peer, unpack(peer.start())[0], initialize()))
-        self.assertEqual([m['method'] for m in messages], ['initialized'])
+        self.assertEqual([m['method'] for m in messages], ['initialized', 'product/read'])
         self.assertFalse(peer.ready)
-        return peer
+        return peer, messages[1]
+
+    @staticmethod
+    def workbuddy_product(**changes):
+        value = dict(product(), productVersion='5.11.3')
+        value.update(changes)
+        return value
 
     def notify(self, peer, method, params):
         return unpack(peer.receive(wire({'jsonrpc': '2.0', 'method': method, 'params': params})))
 
-    def test_ready_after_committed_product_and_matching_readback(self):
-        peer = self.start(expected_account_digest=None, capture_account=True)
-        self.assertEqual(self.notify(peer, 'account/updated', identity()), [])
-        self.assertFalse(peer.ready)
-        committed = dict(product(), generation=2, revision='synthetic-authenticated')
-        read_product, = self.notify(peer, 'product/updated', committed)
+    def test_ready_from_explicit_account_and_product_reads_without_notifications(self):
+        peer, read_product = self.start(expected_account_digest=None, capture_account=True)
+        committed = self.workbuddy_product(generation=2, revision='synthetic-authenticated')
         read_account, = unpack(response(peer, read_product, committed))
+        self.assertEqual(read_account['method'], 'account/read')
         status, = unpack(response(peer, read_account, identity()))
+        self.assertEqual(status['method'], 'auth/status')
         response(peer, status, {'authenticated': True})
         self.assertTrue(peer.ready)
         self.assertEqual(peer.restored_digest, account_identity_digest(identity()['account']))
 
+    def test_startup_notifications_match_the_explicit_reads(self):
+        peer, read_product = self.start(expected_account_digest=None, capture_account=True)
+        committed = self.workbuddy_product(generation=2, revision='synthetic-authenticated')
+        self.assertEqual(self.notify(peer, 'account/updated', identity()), [])
+        self.assertEqual(self.notify(peer, 'product/updated', committed), [])
+        read_account, = unpack(response(peer, read_product, committed))
+        status, = unpack(response(peer, read_account, identity()))
+        response(peer, status, {'authenticated': True})
+        self.assertTrue(peer.ready)
+
     def test_anonymous_product_and_changed_account_cannot_admit_session(self):
-        for invalid in ('anonymous', 'different_account'):
+        expected = account_identity_digest(identity()['account'])
+        for invalid in ('anonymous', 'different_account', 'auth_status_false', 'auth_status_invalid'):
             with self.subTest(invalid=invalid):
-                expected = '0' * 64 if invalid == 'different_account' else account_identity_digest(identity()['account'])
-                peer = self.start(expected_account_digest=expected)
-                self.notify(peer, 'account/updated', identity())
-                self.notify(peer, 'product/updated', product())
+                peer, read_product = self.start(expected_account_digest=expected)
+                read_account, = unpack(response(peer, read_product, self.workbuddy_product()))
+                account_value = identity()
+                if invalid == 'anonymous':
+                    account_value = {'state': 'unauthenticated', 'mode': None, 'account': None}
+                elif invalid == 'different_account':
+                    account_value = dict(identity(), account={'id': 'other-synthetic-user'})
+                requests = response(peer, read_account, account_value)
+                if invalid in ('auth_status_false', 'auth_status_invalid'):
+                    auth_status, = unpack(requests)
+                    response(peer, auth_status, {'authenticated': False if invalid == 'auth_status_false' else 1})
                 self.assertFalse(peer.ready)
                 self.assertTrue(peer.failure_code)
                 self.assertEqual(peer.new_session('/synthetic'), ())
 
-    def test_signed_release_version_checked_in_notification_and_readback(self):
-        for published, returned in (('5.11.3', '5.11.3'), ('5.9.3', None), ('5.11.3', '5.9.3')):
-            with self.subTest(published=published, returned=returned):
-                peer = self.start(capture_account=True, expected_account_digest=None, product_version='5.11.3')
-                self.notify(peer, 'account/updated', identity())
-                ready = dict(product(), generation=2, productVersion=published)
-                options = self.notify(peer, 'product/updated', ready)
-                if returned is not None:
-                    read_product, = options
-                    replies = unpack(response(peer, read_product, dict(ready, productVersion=returned)))
-                    if returned == '5.11.3':
-                        read_account, = replies
-                        auth, = unpack(response(peer, read_account, identity()))
-                        response(peer, auth, {'authenticated': True})
-                self.assertEqual(peer.ready, returned == '5.11.3')
+    def test_signed_release_version_checked_in_product_read(self):
+        for version in ('5.11.3', '5.9.3'):
+            with self.subTest(version=version):
+                peer, read_product = self.start(capture_account=True, expected_account_digest=None)
+                ready = self.workbuddy_product(generation=2, productVersion=version)
+                replies = unpack(response(peer, read_product, ready))
+                if version == '5.11.3':
+                    read_account, = replies
+                    auth, = unpack(response(peer, read_account, identity()))
+                    response(peer, auth, {'authenticated': True})
+                self.assertEqual(peer.ready, version == '5.11.3')
                 self.assertEqual(peer.failure_code, None if peer.ready else 'protocol')
 
     def test_failed_or_interrupted_process_with_verified_cleanup_releases_profile(self):

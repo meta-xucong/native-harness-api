@@ -58,6 +58,8 @@ for line in sys.stdin:
                 emit({'method': 'product/updated', 'params': PRODUCT})
         continue
     elif method == 'product/read':
+        if MODE == 'node_product_timeout':
+            continue
         result = PRODUCT
     elif method == 'account/read':
         result = ACCOUNT

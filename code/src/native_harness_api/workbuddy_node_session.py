@@ -30,39 +30,43 @@ class WorkBuddyNodeSession(PublicSfeSession):
         return super()._request(method, params, inner)
 
     def _after_initialize(self):
-        # A managed account can read as authenticated before the asynchronous
-        # restore commits. Wait for beta16's Account then Product publications.
+        # Read the managed state directly. The updated notifications describe
+        # commits; they are not a startup snapshot and may not be published
+        # when the existing account is already present.
         self._restoring = True
-        self._last_setup_step = 'account/updated'
-        return ()
+        return (self._request('product/read', {}),)
 
     def _incoming(self, value):
-        if self._restoring and value['method'] in ('account/updated', 'product/updated'):
+        if self._restoring and not self.ready and value['method'] in ('account/updated', 'product/updated'):
             check(keys(value, ('jsonrpc', 'method', 'params')) and self.tick())
             payload = value['params']
             if value['method'] == 'account/updated':
-                check(self.restored_digest is None and account(payload))
-                digest = account_identity_digest(payload['account'])
-                check(self._capture_account or digest == self.expected_account_digest)
-                self.restored_digest = digest
-                self._last_setup_step = 'product/updated'
-                if self._capture_account:
-                    who = payload['account']
-                    self.identity = (who['id'], who.get('displayName'), (who.get('organization') or {}).get('id'))
-                return ()
-            check(self.restored_digest is not None and product(payload, version=self._product_version)
-                  and payload['generation'] >= 2)
-            self._restoring = False
-            self._product_revision = payload['generation'], payload['revision']
-            return (self._request('product/read', {}),)
+                self._accept_account(payload)
+            else:
+                self._check_product(payload)
+            return ()
         return super()._incoming(value)
 
     def _check_product(self, value):
-        check(product(value, version=self._product_version)
-              and (value['generation'], value['revision']) == self._product_revision)
+        check(product(value, version=self._product_version))
+        revision = value['generation'], value['revision']
+        check(self._product_revision is None or revision == self._product_revision)
+        self._product_revision = revision
+
+    def _accept_account(self, value):
+        check(account(value))
+        digest = account_identity_digest(value['account'])
+        if self.restored_digest is not None:
+            check(digest == self.restored_digest)
+            return
+        check(self._capture_account or digest == self.expected_account_digest)
+        self.restored_digest = digest
+        if self._capture_account:
+            who = value['account']
+            self.identity = (who['id'], who.get('displayName'), (who.get('organization') or {}).get('id'))
 
     def _check_account(self, value):
-        check(account(value) and account_identity_digest(value['account']) == self.restored_digest)
+        self._accept_account(value)
 
     @property
     def awaiting_session_new(self):
