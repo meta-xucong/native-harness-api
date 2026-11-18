@@ -70,6 +70,7 @@ class WorkBuddyNodeSession(PublicSfeSession):
 
     def evidence(self):
         return {**super().evidence(), 'last_setup_step': self._last_setup_step,
+                'account_read_confirmed': self._account,
                 'session_new_intent_issued': self._session_new_intent_issued}
 
 

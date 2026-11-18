@@ -18,7 +18,7 @@
 .\Client.cmd recover --profile "<原绝对路径>" --known-target-config "<已有 windows-node.json 绝对路径>"
 ```
 
-此操作只读取官方账号和 Product 状态，不建立 session、不选择模型、不发 prompt，也不查询或释放旧任务；匹配失败时 profile 继续保持未知。原账本和 journal 必须原样保留。普通 `unknown_retained` 登录恢复仍由你在终端确认账号。
+此操作只读取官方账号和 Product 状态，不建立 session、不选择模型、不发 prompt，也不查询或释放旧任务；匹配失败时 profile 继续保持未知。失败时只输出固定 setup 阶段、错误类别、清理布尔值与首个失败帧的脱敏结构。原账本和 journal 必须原样保留。普通 `unknown_retained` 登录恢复仍由你在终端确认账号。
 
 恢复会持有原 profile 锁。进程清理未知或上次恢复中断的 profile 需保留现场。若结果提示清理未确认，保留窗口。
 

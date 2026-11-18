@@ -15,6 +15,40 @@ from public_harness_models import RETAINED, hold_retained
 from public_harness_runtime_assets import verify_node_runtime_assets, workbuddy_command
 
 
+_RECOVERY_STEPS = ('launch', 'initialize', 'account/updated', 'product/updated',
+                   'product/read', 'account/read', 'auth/status')
+_RECOVERY_PROTOCOL_FAILURES = ('timeout', 'eof', 'transport', 'protocol', 'interaction_refused',
+                               'evidence_changed', 'limit', 'rpc_error', 'prompt_ack_missing_fields')
+_RECOVERY_OWNED_FAULTS = ('CANCEL_REQUESTED', 'EXECUTION_UNCONFIRMED', 'TURN_NOT_COMPLETED',
+                          'CLOSE_UNCONFIRMED', 'CLEANUP_UNCONFIRMED', 'SESSION_CLOSE_UNCONFIRMED',
+                          'SEND_UNCONFIRMED', 'INVALID_FRAME', 'STDERR_LIMIT', 'OUTPUT_LIMIT',
+                          'FRAME_LIMIT', 'READ_FAILED', 'WRITE_FAILED')
+
+
+def recovery_diagnostic(result, protocol):
+    """Project only fixed recovery stages, booleans, and the protocol's safe frame summary."""
+    evidence = protocol.evidence()
+    raw_fault = result.get('fault')
+    raw_failure = evidence.get('failure_code')
+    raw_step = evidence.get('last_setup_step')
+    cleanup = result.get('cleanup') if type(result.get('cleanup')) is dict else {}
+    diagnostic = {
+        'owned_fault': raw_fault if raw_fault in _RECOVERY_OWNED_FAULTS else ('other' if raw_fault else None),
+        'protocol_failure': raw_failure if raw_failure in _RECOVERY_PROTOCOL_FAILURES else ('other' if raw_failure else None),
+        'last_setup_step': raw_step if raw_step in _RECOVERY_STEPS else 'unknown',
+        'account_read_confirmed': evidence.get('account_read_confirmed') is True,
+        'protocol_ready': evidence.get('protocol_ready') is True,
+        'cleanup_confirmed': result.get('cleanup_confirmed') is True,
+        'natural_exit_zero': result.get('natural_exit_zero') is True,
+        'cleanup': {key: cleanup.get(key) is True for key in
+                    ('host_exited', 'owned_job_empty', 'handles_closed', 'cleanup_complete', 'io_threads_stopped')},
+    }
+    frame = evidence.get('first_failed_frame')
+    if type(frame) is dict:
+        diagnostic['first_failed_frame'] = frame
+    return diagnostic
+
+
 def known_account_fingerprint(config_path, profile_root):
     """Read only a previously frozen target identity for this exact profile."""
     try:
@@ -31,7 +65,8 @@ def known_account_fingerprint(config_path, profile_root):
         return None
 
 
-def recover(assets, profile, confirm, *, transport=None, expected_account_fingerprint=None):
+def recover(assets, profile, confirm, *, transport=None, expected_account_fingerprint=None,
+            diagnostic_sink=None):
     """Hold the profile lock across restore, process cleanup and confirmation."""
     engine = None
     cleaned = False
@@ -56,6 +91,8 @@ def recover(assets, profile, confirm, *, transport=None, expected_account_finger
         cleaned = all(result['cleanup'].get(key) is True for key in
                       ('host_exited', 'owned_job_empty', 'handles_closed', 'cleanup_complete', 'io_threads_stopped'))
         if not cleaned:
+            if diagnostic_sink is not None:
+                diagnostic_sink(recovery_diagnostic(result, engine.protocol))
             return 'CLEANUP_UNCONFIRMED'
         protocol = engine.protocol
         if not result['cleanup_confirmed'] or result['fault'] or not protocol.ready:
@@ -63,6 +100,8 @@ def recover(assets, profile, confirm, *, transport=None, expected_account_finger
                 profile.finish_recovery(None)
             else:
                 profile.finish_execution(cleanup_confirmed=True)
+            if diagnostic_sink is not None:
+                diagnostic_sink(recovery_diagnostic(result, protocol))
             return 'RECOVERY_CANCELLED' if result['fault'] == 'CANCEL_REQUESTED' else 'ACCOUNT_OR_PRODUCT_NOT_READY'
         if uncertain:
             accepted = False
@@ -107,7 +146,11 @@ def main(assets_root, argv=None):
         profile = open_profile(args.profile)
         expected = (known_account_fingerprint(args.known_target_config, profile.root)
                     if profile.state == 'execution_unknown' and args.known_target_config else None)
-        status = recover(assets, profile, confirm_account, expected_account_fingerprint=expected)
+        def show_diagnostic(value):
+            print('Safe recovery diagnostics (no account ID, token, or log content): ' +
+                  json.dumps(value, sort_keys=True, separators=(',', ':')), flush=True)
+        status = recover(assets, profile, confirm_account, expected_account_fingerprint=expected,
+                         diagnostic_sink=show_diagnostic)
         messages = {
             'RESTORED': '原 profile 的账号和 Product 已就绪，进程已退出。可以运行 models 查看目录。',
             'PROFILE_RECONCILED_TASK_UNCHANGED': '当前账号与原冻结绑定一致。仅恢复 profile 账号/Product 状态；旧任务、账本和 journal 未核验、未释放。',

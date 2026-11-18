@@ -151,6 +151,44 @@ class WorkBuddyNodeSessionTests(unittest.TestCase):
         engine.assert_not_called()
         profile.close.assert_called_once()
 
+    def test_recovery_failure_diagnostic_is_allowlisted_and_locates_setup_stage(self):
+        profile = Mock(state='unknown_retained', root=Path(r'C:\Profiles\workbuddy-managed-test'))
+        profile.environment.return_value = {}
+        engine = Mock(_attempted=True, protocol=SimpleNamespace(
+            ready=False,
+            evidence=lambda: {'protocol_ready':False,'account_read_confirmed':True,
+                'failure_code':'rpc_error','last_setup_step':'product/read',
+                'first_failed_frame':{'kind':'rpc_error','method':'product/read','rpc_error_code':-32603},
+                'private':'must-not-escape'}))
+        engine.run.return_value = {'fault':None,'cleanup_confirmed':False,'natural_exit_zero':False,
+            'cleanup':dict.fromkeys(('host_exited','owned_job_empty','handles_closed','cleanup_complete','io_threads_stopped'),True)}
+        assets = {'adapter_id':ADAPTER_ID,'host_node':'node.exe','launcher':'launcher.mjs',
+                  'product_config':'product.json','product_version':'5.11.3'}
+        diagnostics = []
+        with patch.object(recovery, 'WorkBuddyRecoverySession', return_value=engine), \
+             patch.object(recovery, 'workbuddy_command', return_value=['synthetic.exe']):
+            result = recovery.recover(assets, profile, Mock(), expected_account_fingerprint='a' * 64,
+                                      diagnostic_sink=diagnostics.append)
+        self.assertEqual(result, 'ACCOUNT_OR_PRODUCT_NOT_READY')
+        self.assertEqual(diagnostics, [{'owned_fault':None,'protocol_failure':'rpc_error',
+            'last_setup_step':'product/read','account_read_confirmed':True,'protocol_ready':False,
+            'cleanup_confirmed':False,'natural_exit_zero':False,
+            'cleanup':dict.fromkeys(('host_exited','owned_job_empty','handles_closed','cleanup_complete','io_threads_stopped'),True),
+            'first_failed_frame':{'kind':'rpc_error','method':'product/read','rpc_error_code':-32603}}])
+        profile.finish_recovery.assert_called_once_with(None)
+        profile.close.assert_called_once()
+
+    def test_recovery_diagnostic_preserves_fixed_io_fault(self):
+        protocol = SimpleNamespace(evidence=lambda: {
+            'protocol_ready':False,'account_read_confirmed':False,
+            'failure_code':None,'last_setup_step':'initialize','private':'must-not-escape'})
+        diagnostic = recovery.recovery_diagnostic(
+            {'fault':'READ_FAILED','cleanup_confirmed':False,'natural_exit_zero':False,'cleanup':{}}, protocol)
+        self.assertEqual(diagnostic['owned_fault'], 'READ_FAILED')
+        self.assertIsNone(diagnostic['protocol_failure'])
+        self.assertEqual(diagnostic['last_setup_step'], 'initialize')
+        self.assertNotIn('private', diagnostic)
+
     def test_known_fingerprint_requires_exact_frozen_profile_target(self):
         digest = 'a' * 64
         root = r'C:\Profiles\workbuddy-managed-test'
