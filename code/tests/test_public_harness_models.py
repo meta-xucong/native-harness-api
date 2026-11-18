@@ -46,6 +46,38 @@ class ModelTests(unittest.TestCase):
         for mode in ('malformed','interaction','late','nonzero','close_hang'):
             r,e=self.run_engine(mode);self.assertFalse(r['success'],mode);self.assertIsNone(r['catalog']);self.assertNotIn('PRIVATE_SECRET',json.dumps(r))
 
+    def test_failure_diagnostic_is_allowlisted_and_contains_only_safe_summary(self):
+        from types import SimpleNamespace
+        protocol=SimpleNamespace(
+            coordinator=SimpleNamespace(fault='TIMEOUT',phase='creating'),
+            evidence=lambda:{'failure_code':'rpc_error','last_setup_step':'session/new',
+                             'account_verified':False,'protocol_ready':False,
+                             'first_failed_frame':{'kind':'rpc_error','method':'session/new'},
+                             'account_id':'PRIVATE_ACCOUNT','token':'PRIVATE_TOKEN'})
+        engine=SimpleNamespace(protocol=protocol,fault='CATALOG_REJECTED',catalog=None)
+        result={'session_closed':False,'cleanup_confirmed':False,'natural_exit_zero':False}
+        diagnostic=models.model_discovery_diagnostic(result,engine)
+        self.assertEqual(diagnostic['owned_fault'],'CATALOG_REJECTED')
+        self.assertEqual(diagnostic['protocol_failure'],'rpc_error')
+        self.assertEqual(diagnostic['last_setup_step'],'session/new')
+        self.assertEqual(diagnostic['coordinator_fault'],'TIMEOUT')
+        self.assertEqual(diagnostic['session_phase'],'creating')
+        encoded=json.dumps(diagnostic)
+        self.assertNotIn('PRIVATE_ACCOUNT',encoded);self.assertNotIn('PRIVATE_TOKEN',encoded)
+        self.assertNotIn('account_id',encoded);self.assertNotIn('token',encoded)
+
+    def test_failure_diagnostic_redacts_unrecognized_categories(self):
+        from types import SimpleNamespace
+        protocol=SimpleNamespace(coordinator=SimpleNamespace(fault='PRIVATE_TEXT',phase='PRIVATE_PHASE'),
+                                 evidence=lambda:{'failure_code':'PRIVATE_TEXT','last_setup_step':'PRIVATE_TEXT'})
+        engine=SimpleNamespace(protocol=protocol,fault='PRIVATE_TEXT',catalog=None)
+        diagnostic=models.model_discovery_diagnostic({},engine)
+        self.assertEqual(diagnostic['owned_fault'],'other')
+        self.assertEqual(diagnostic['protocol_failure'],'other')
+        self.assertEqual(diagnostic['last_setup_step'],'unknown')
+        self.assertEqual(diagnostic['coordinator_fault'],'other')
+        self.assertEqual(diagnostic['session_phase'],'unknown')
+
     def test_grouped_and_invalid_choices(self):
         x=options();x[0]['options']=[{'groupId':'g','name':'Group','options':x[0]['options']}]
         self.assertEqual(len(models.project_models(x)['models']),2)
@@ -127,6 +159,30 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(models.main(['--explain']),0)
             self.assertEqual(models.main(['--unknown','PRIVATE_SECRET']),1)
             self.assertNotIn('PRIVATE_SECRET',out.getvalue()+err.getvalue())
+
+    def test_failed_catalog_prints_safe_diagnostic(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        class TTY(io.StringIO):
+            def isatty(self):return True
+        profile=Profile(Path('C:/Profiles/profile-1'))
+        out=TTY();err=TTY()
+        result={'success':False,'catalog':None,'diagnostics':{'owned_fault':'CATALOG_REJECTED',
+                'protocol_failure':'rpc_error','account_verified':False,'cleanup_confirmed':True}}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(models,'os',SimpleNamespace(name='nt')))
+            stack.enter_context(patch('sys.stdin',TTY()))
+            stack.enter_context(patch('sys.stdout',out));stack.enter_context(patch('sys.stderr',err))
+            stack.enter_context(patch('public_harness_runtime_assets.verify_node_runtime_assets',return_value={}))
+            stack.enter_context(patch('public_harness_login_profile.open_profile',return_value=profile))
+            stack.enter_context(patch.object(models,'discover_models',return_value=result))
+            code=models.main(['--assets-root',r'C:\Native\assets','--profile',str(profile.root)],node_runtime=True)
+        self.assertEqual(code,1)
+        self.assertIn('Catalog unavailable.',out.getvalue())
+        self.assertIn('Safe model discovery diagnostics: ',err.getvalue())
+        self.assertIn('CATALOG_REJECTED',err.getvalue())
+        self.assertNotIn('Safe model discovery diagnostics:',out.getvalue())
+        self.assertNotIn('PRIVATE',out.getvalue()+err.getvalue())
 
     @unittest.skipUnless(os.name=='nt','Windows owned authored peer')
     def test_windows_owned_peer(self):

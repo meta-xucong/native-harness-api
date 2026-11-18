@@ -26,6 +26,50 @@ EXPLAIN = ('Reads the native model choices for an already confirmed retained CN 
            'No catalog is saved on failure; profile reuse requires verified account/Product and owned cleanup. '
            'Model IDs are displayed only after verified cleanup; no binding is saved.')
 
+_MODEL_PROTOCOL_FAILURES = ('timeout', 'eof', 'transport', 'protocol', 'interaction_refused',
+                            'evidence_changed', 'limit', 'rpc_error', 'prompt_ack_missing_fields')
+_MODEL_SETUP_STEPS = ('launch', 'initialize', 'account/updated', 'product/updated',
+                      'product/read', 'account/read', 'auth/status', 'session/new')
+_MODEL_OWNED_FAULTS = ('CANCEL_REQUESTED', 'EXECUTION_UNCONFIRMED', 'TURN_NOT_COMPLETED',
+                       'CLOSE_UNCONFIRMED', 'CLEANUP_UNCONFIRMED', 'SESSION_CLOSE_UNCONFIRMED',
+                       'SEND_UNCONFIRMED', 'INVALID_FRAME', 'STDERR_LIMIT', 'OUTPUT_LIMIT',
+                       'FRAME_LIMIT', 'READ_FAILED', 'WRITE_FAILED', 'CATALOG_CHANGED', 'CATALOG_REJECTED')
+_MODEL_COORDINATOR_FAULTS = ('INVALID_CLOCK', 'TIMEOUT', 'INVALID_NEW_INTENT',
+                             'INVALID_SELECTION_INTENT', 'INVALID_PROMPT_INTENT', 'INVALID_RESPONSE',
+                             'TURN_INDETERMINATE', 'MODEL_EVIDENCE_LOST', 'INVALID_UPDATE', 'DISCONNECTED')
+_MODEL_PHASES = ('new', 'creating', 'created', 'selecting', 'selected', 'prompting',
+                 'running', 'closing', 'closed', 'finished', 'indeterminate')
+
+
+def _safe_category(value, allowed):
+    return value if type(value) is str and value in allowed else ('other' if value else None)
+
+
+def model_discovery_diagnostic(result, engine):
+    """Project only fixed protocol categories and booleans; never surface account or response data."""
+    protocol = getattr(engine, 'protocol', None)
+    evidence = protocol.evidence() if protocol is not None else {}
+    coordinator = getattr(protocol, 'coordinator', None)
+    raw_frame = evidence.get('first_failed_frame') if type(evidence) is dict else None
+    diagnostic = {
+        'owned_fault': _safe_category(getattr(engine, 'fault', None), _MODEL_OWNED_FAULTS),
+        'protocol_failure': _safe_category(evidence.get('failure_code'), _MODEL_PROTOCOL_FAILURES),
+        'last_setup_step': (evidence.get('last_setup_step')
+                            if evidence.get('last_setup_step') in _MODEL_SETUP_STEPS else 'unknown'),
+        'coordinator_fault': _safe_category(getattr(coordinator, 'fault', None), _MODEL_COORDINATOR_FAULTS),
+        'session_phase': (getattr(coordinator, 'phase', None)
+                          if getattr(coordinator, 'phase', None) in _MODEL_PHASES else 'unknown'),
+        'catalog_received': getattr(engine, 'catalog', None) is not None,
+        'account_verified': evidence.get('account_verified') is True,
+        'protocol_ready': evidence.get('protocol_ready') is True,
+        'session_closed': result.get('session_closed') is True,
+        'cleanup_confirmed': result.get('cleanup_confirmed') is True,
+        'natural_exit_zero': result.get('natural_exit_zero') is True,
+    }
+    if type(raw_frame) is dict:
+        diagnostic['first_failed_frame'] = raw_frame
+    return diagnostic
+
 
 def require(ok):
     if not ok: raise ValueError('CATALOG_REJECTED')
@@ -184,6 +228,8 @@ def discover_models(assets, profile, *, transport=None, timeout=60, cleanup_time
                 profile.close(); result['profile_closed'] = True
             except BaseException: pass
         if not result['profile_closed']: RETAINED.append((engine,profile))
+    if not result['success']:
+        result['diagnostics'] = model_discovery_diagnostic(result, engine)
     return result
 
 
@@ -252,7 +298,13 @@ def main(argv=None, *, node_runtime=False):
                 print(model['id'] + '  ' + ascii(model['name']))
             print('Current model: ' + result['catalog']['current_model_id'])
             print('Choose an exact ID for native_model in your local configuration; no binding was written.')
-        else: print('Catalog unavailable. No model binding saved; profile may require reconciliation.', file=sys.stderr if exporting else sys.stdout)
+        else:
+            stream = sys.stderr if exporting else sys.stdout
+            print('Catalog unavailable. No model binding saved; profile may require reconciliation.', file=stream)
+            diagnostic = result.get('diagnostics')
+            if type(diagnostic) is dict:
+                print('Safe model discovery diagnostics: ' +
+                      json.dumps(diagnostic, sort_keys=True, separators=(',',':')), file=sys.stderr)
         hold_retained()
         return 0 if result['success'] else 1
     except (Exception,KeyboardInterrupt):
