@@ -26,6 +26,13 @@ _FRAME_METHODS = ('initialize', 'product/read', 'account/read', 'auth/status', '
                   'session/set_config_option', 'session/prompt', 'session/close', 'session/update',
                   'elicitation/create', 'session/request_permission', 'account/updated',
                   'product/updated', '$/cancel_request')
+_RPC_ERROR_DETAILS = ('server_not_initialized', 'workspace_product_changed',
+                      'workspace_product_lease_stale', 'product_transition_failed',
+                      'harness_shutting_down', 'product_auth_changed',
+                      'product_lifecycle_unavailable', 'product_projection_unavailable',
+                      'managed_product_not_ready', 'product_provision_required',
+                      'external_product_provision_unavailable', 'product_provision_in_progress',
+                      'product_provision_reservation_stale', 'other')
 _PROMPT_ACK_FIELDS = ('messageId', '_meta', '_meta.' + REQUEST_ID)
 _SESSION_UPDATE_TYPES = ('agent_message', 'agent_message_chunk', 'agent_thought', 'agent_thought_chunk',
                          'available_commands_update', 'config_option_update', 'notice', 'plan_update',
@@ -46,6 +53,9 @@ def safe_failed_frame(value):
         code = value.get('rpc_error_code')
         if type(code) is int and abs(code) <= (1 << 53) - 1:
             result['rpc_error_code'] = code
+        detail = value.get('rpc_error_detail')
+        if detail in _RPC_ERROR_DETAILS:
+            result['rpc_error_detail'] = detail
     if result['kind'] == 'prompt_ack_missing_fields':
         fields = value.get('missing_fields')
         if type(fields) in (list, tuple):
@@ -197,6 +207,9 @@ class PublicSfeSession:
             self._first_failed_frame = safe_failed_frame(dict(kind=kind, method=method, **details))
         return self.fail(reason)
 
+    def _rpc_error_detail(self, code, message):
+        return None
+
     def tick(self):
         if not self.coordinator.tick():
             self.fail('timeout')
@@ -279,7 +292,11 @@ class PublicSfeSession:
                 error = v['error']
                 check(type(error['code']) is int and type(error['message']) is str)
                 self._pending.pop(v['id'])
-                return self._fail_frame('rpc_error', method, reason='rpc_error', rpc_error_code=error['code'])
+                details = {'rpc_error_code': error['code']}
+                detail = self._rpc_error_detail(error['code'], error['message'])
+                if detail is not None:
+                    details['rpc_error_detail'] = detail
+                return self._fail_frame('rpc_error', method, reason='rpc_error', **details)
             check(keys(v, ('jsonrpc', 'id', 'result')))
             self._pending.pop(v['id'])
             if inner is not None:

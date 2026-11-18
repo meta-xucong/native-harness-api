@@ -76,6 +76,29 @@ class WorkBuddyNodeSessionTests(unittest.TestCase):
         response(peer, status, {'authenticated': True})
         self.assertTrue(peer.ready)
 
+    def test_not_ready_rpc_error_keeps_only_official_safe_category(self):
+        expected = account_identity_digest(identity()['account'])
+        peer, product_req = self.start(expected_account_digest=expected)
+        account_req, = unpack(response(peer, product_req, self.workbuddy_product()))
+        auth_req, = unpack(response(peer, account_req, identity()))
+        response(peer, auth_req, {'authenticated': True})
+        session_req, = unpack(peer.new_session('/synthetic'))
+        peer.receive(wire({'jsonrpc': '2.0', 'id': session_req['id'], 'error': {
+            'code': -32002, 'message': 'Server not initialized',
+            'data': {'message': 'PRIVATE', 'token': 'PRIVATE'}}}))
+        self.assertEqual(peer.evidence()['first_failed_frame'], {
+            'kind': 'rpc_error', 'method': 'session/new', 'rpc_error_code': -32002,
+            'rpc_error_detail': 'server_not_initialized'})
+        self.assertNotIn('PRIVATE', str(peer.evidence()))
+
+        peer, req = self.start(expected_account_digest=expected)
+        peer.receive(wire({'jsonrpc': '2.0', 'id': req['id'], 'error': {
+            'code': -32002, 'message': 'PRIVATE vendor message'}}))
+        self.assertEqual(peer.evidence()['first_failed_frame'], {
+            'kind': 'rpc_error', 'method': 'product/read', 'rpc_error_code': -32002,
+            'rpc_error_detail': 'other'})
+        self.assertNotIn('PRIVATE', str(peer.evidence()))
+
     def test_anonymous_product_and_changed_account_cannot_admit_session(self):
         expected = account_identity_digest(identity()['account'])
         for invalid in ('anonymous', 'different_account', 'auth_status_false', 'auth_status_invalid'):

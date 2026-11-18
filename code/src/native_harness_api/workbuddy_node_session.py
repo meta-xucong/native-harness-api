@@ -10,6 +10,21 @@ class WorkBuddyNodeSession(PublicSfeSession):
     RETAIN_LATE_SESSION_FOR_CLOSE = True
     _SETUP_REQUESTS = ('initialize', 'product/read', 'account/read', 'auth/status',
                        'session/new', 'session/set_config_option')
+    _NOT_READY_ERRORS = {
+        'Server not initialized': 'server_not_initialized',
+        'Workspace Product changed during request admission': 'workspace_product_changed',
+        'Workspace Product lease is stale': 'workspace_product_lease_stale',
+        'Product generation transition failed; restart Agent Harness': 'product_transition_failed',
+        'Agent Harness is shutting down': 'harness_shutting_down',
+        'Product state changed while Agent work depended on the prior authentication; restart Agent Harness': 'product_auth_changed',
+        'Product lifecycle is unavailable': 'product_lifecycle_unavailable',
+        'Product projection is unavailable': 'product_projection_unavailable',
+        'Managed Product is not ready for this connection profile': 'managed_product_not_ready',
+        'Product provisioning is required for the current Account binding': 'product_provision_required',
+        'External Product provisioning is unavailable': 'external_product_provision_unavailable',
+        'Product provisioning is already in progress': 'product_provision_in_progress',
+        'Product provision reservation is no longer current': 'product_provision_reservation_stale',
+    }
 
     def __init__(self, *, expected_account_digest, capture_account=False, product_version='5.9.3', **kwargs):
         super().__init__(expected_account_digest='0' * 64 if capture_account else expected_account_digest, **kwargs)
@@ -28,6 +43,11 @@ class WorkBuddyNodeSession(PublicSfeSession):
         if method == 'session/new':
             self._session_new_intent_issued = True
         return super()._request(method, params, inner)
+
+    def _rpc_error_detail(self, code, message):
+        if code != -32002:
+            return None
+        return self._NOT_READY_ERRORS.get(message, 'other')
 
     def _after_initialize(self):
         # Read the managed state directly. The updated notifications describe
