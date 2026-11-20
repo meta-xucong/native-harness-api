@@ -33,8 +33,9 @@ See [command shim](BETA15_COMMAND_SHIM.md).
 
 ## I/O, result and lifecycle boundaries
 
-Each UTF-8 response frame is capped at 256 KiB; stdout is limited to 4 MiB and
-512 queued frames, stderr to 64 KiB. Raw stderr is counted and discarded. A single
+Each UTF-8 response frame is capped at 256 KiB; cumulative stdout is limited to
+64 MiB and 65,536 frames, stderr to 64 KiB. The 512-position writer queue applies
+bounded pipe backpressure. Raw stderr is counted and discarded. A single
 writer handles bounded intents and checks their deadline before each write. Any
 unconfirmed send remains uncertain; it is not retried. RPC responses and updates
 are dispatched serially to the coordinator, including events preceding prompt ACK.

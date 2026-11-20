@@ -10,11 +10,14 @@ import time
 import threading
 import uuid
 
-from .contracts import Identity, canonical, checked_task, completion, digest, envelope, identifier, normalize_request
+from .contracts import MAX_RESULT_BYTES, Identity, canonical, checked_task, completion, digest, envelope, identifier, normalize_request
 from .errors import ChannelError
 from .event_contract import project_events
 from .facade import Facade
 from .http_server import EventStream, single_header
+
+MAX_OBSERVATION_WAIT_SECONDS = 7200
+STREAM_HEARTBEAT_SECONDS = 15
 
 
 def normalize_provider_request(payload):
@@ -26,7 +29,7 @@ def normalize_provider_request(payload):
         raise ChannelError("INVALID_STREAM", 400)
     if "stream_options" in value:
         options = value.pop("stream_options")
-        if (not stream or not isinstance(options, dict) or set(options) - {"include_usage"}
+        if (not isinstance(options, dict) or set(options) - {"include_usage"}
                 or ("include_usage" in options and type(options["include_usage"]) is not bool)):
             raise ChannelError("INVALID_STREAM_OPTIONS", 400, param="stream_options")
     value["stream"] = False  # Observation preferences do not change execution.
@@ -41,7 +44,7 @@ def sse(value):
 
 
 class OpenAIProvider:
-    def __init__(self, services, *, mode="disabled", wait_seconds=180, poll_seconds=.05):
+    def __init__(self, services, *, mode="disabled", wait_seconds=2700, poll_seconds=.25):
         # Reuse credential / execution-mode / binding validation, not its private
         # X-Native ingress. No second state store or dispatcher is introduced.
         self.core = Facade(services, mode=mode, wait_seconds=0)
@@ -53,7 +56,7 @@ class OpenAIProvider:
         for part in service.owner:
             identifier(part)
         if (type(wait_seconds) not in (int, float) or not math.isfinite(wait_seconds)
-                or not 0 <= wait_seconds <= 300 or type(poll_seconds) not in (int, float)
+                or not 0 <= wait_seconds <= MAX_OBSERVATION_WAIT_SECONDS or type(poll_seconds) not in (int, float)
                 or not math.isfinite(poll_seconds) or not .001 <= poll_seconds <= 1):
             raise ValueError("Invalid bounded provider observation timing")
         self.services = self.core.services
@@ -70,6 +73,8 @@ class OpenAIProvider:
                 for alias in models]}, {}
         if method != "POST" or path != "/v1/chat/completions":
             raise ChannelError("NOT_FOUND", 404)
+        if single_header(headers, "X-Native-Stream-Protocol", required=False) is not None:
+            raise ChannelError("NATIVE_STREAM_PROTOCOL_UNSUPPORTED", 400)
         request, stream = normalize_provider_request(payload)
         key = single_header(headers, "Idempotency-Key", required=False)
         if key is not None and (len(key) > 256 or any(ord(c) < 33 or ord(c) > 126 for c in key)):
@@ -152,26 +157,51 @@ class OpenAIProvider:
 
     def _stream(self, task, context, deadline):
         bridge, identity, request_digest, frozen_binding, task_id = context
-        cursor, sent = 0, ""
+        cursor, sent_parts, sent_length, sent_bytes = 0, [], 0, 0
+        last_heartbeat = time.monotonic()
+
+        def heartbeat():
+            nonlocal last_heartbeat
+            now = time.monotonic()
+            if now - last_heartbeat < STREAM_HEARTBEAT_SECONDS:
+                return None
+            last_heartbeat = now
+            return b": observing\n\n"
+
         def chunk(delta, finish=None):
             return sse({"id": "chatcmpl-" + task_id, "object": "chat.completion.chunk",
                         "created": task["created"], "model": task["request"]["binding"]["model_alias"],
                         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
         def suffix(text):
-            nonlocal sent
-            if not text.startswith(sent):
+            nonlocal sent_length, sent_bytes
+            size = len(text.encode("utf-8"))
+            if size > MAX_RESULT_BYTES:
+                raise ChannelError("RESULT_TOO_LARGE", 413, accepted=True)
+            offset = 0
+            for part in sent_parts:
+                if not text.startswith(part, offset):
+                    raise ChannelError("NATIVE_STREAM_REWRITE_REQUIRED", 409, accepted=True)
+                offset += len(part)
+            if len(text) < sent_length:
                 raise ChannelError("NATIVE_STREAM_REWRITE_REQUIRED", 409, accepted=True)
-            delta, sent = text[len(sent):], text
+            delta = text[sent_length:]
+            # A complete snapshot becomes the new comparison baseline. Keeping
+            # every old delta here would make each later snapshot rescan the
+            # entire history even though the bytes have already been verified.
+            sent_parts[:] = [text]
+            sent_length = len(text)
+            sent_bytes = size
             return delta
         try:
             self._check(task, context)
             yield chunk({"role": "assistant"})
+            last_heartbeat = time.monotonic()
             while True:
                 if task.get("result") or task.get("result_expired"):
                     final = completion(task)
                 else:
                     page = self._call_bridge(lambda: project_events(
-                        bridge.events(task_id, cursor), task, identity,
+                        bridge.events(task_id, cursor, format="v2"), task, identity,
                         request_digest, frozen_binding, bridge, cursor))
                     final = None
                     for event in page["events"]:
@@ -180,12 +210,24 @@ class OpenAIProvider:
                             delta = suffix(data["text"])
                             if delta:
                                 yield chunk({"content": delta})
+                                last_heartbeat = time.monotonic()
+                        elif kind == "text_delta":
+                            size = len(data["text"].encode("utf-8"))
+                            if sent_bytes + size > MAX_RESULT_BYTES:
+                                raise ChannelError("RESULT_TOO_LARGE", 413, accepted=True)
+                            sent_parts.append(data["text"])
+                            sent_length += len(data["text"])
+                            sent_bytes += size
+                            yield chunk({"content": data["text"]})
+                            last_heartbeat = time.monotonic()
                         elif kind == "completion":
                             final = data
                         elif kind == "task_error":
                             raise ChannelError(data["code"], data["status"], accepted=True)
                         else:
-                            yield b": observing\n\n"
+                            frame = heartbeat()
+                            if frame:
+                                yield frame
                     cursor = page["next_cursor"]
                     if final is None and page["has_more"]:
                         if time.monotonic() >= deadline:
@@ -202,7 +244,9 @@ class OpenAIProvider:
                     yield b"data: [DONE]\n\n"
                     return
                 self._pause(task, deadline)
-                yield b": observing\n\n"
+                frame = heartbeat()
+                if frame:
+                    yield frame
                 # Refresh liveness and validate the same task. Durable event
                 # pages still own the sequence; no subsequent call can submit.
                 task = self._call_bridge(bridge.task, task_id)

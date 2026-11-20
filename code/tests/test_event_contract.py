@@ -35,6 +35,20 @@ class EventTests(unittest.TestCase):
         self.assertEqual(self.project(), self.page)
         self.assertIsNone(self.project()["terminal_seq"])
 
+    def test_v2_delta_is_explicit_and_v1_rejects_new_event_type(self):
+        page={"schema_version":"native-events-v2", "remote_task_id":"task-1",
+              "events":[{"seq":1,"type":"text_delta","data":{"text":"partial"}}],
+              "next_cursor":1,"has_more":False,"terminal_seq":None}
+        self.assertEqual(self.project(page),page)
+        with self.assertRaises(ChannelError):
+            self.project({**page,"schema_version":"native-events-v1"})
+
+    def test_v2_can_replay_legacy_snapshot_rows(self):
+        page={"schema_version":"native-events-v2", "remote_task_id":"task-1",
+              "events":[{"seq":1,"type":"text_snapshot","data":{"text":"old task"}}],
+              "next_cursor":1,"has_more":False,"terminal_seq":None}
+        self.assertEqual(self.project(page),page)
+
     def test_terminal_rechecks_identity_and_authoritative_result(self):
         self.task["result"] = task_result()["result"]
         self.page.update(events=[{"seq": 1, "type": "task_terminal",
@@ -64,6 +78,9 @@ class EventTests(unittest.TestCase):
                       {"events": [{**event, "data": {"text": "x", "private": "secret"}}]}]:
             with self.subTest(patch=patch), self.assertRaises(ChannelError):
                 self.project({**good, **patch})
+        bad_status={**self.page,"events":[{"seq":1,"type":"native_status",
+                    "data":{"state":"running","stop_reason":"end_turn"}}],"next_cursor":1}
+        with self.assertRaises(ChannelError):self.project(bad_status)
         for cursor in ["", "01", "-1", "1.0", "9007199254740992", "1\n"]:
             with self.assertRaises(ChannelError):
                 parse_cursor(cursor)

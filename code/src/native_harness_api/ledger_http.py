@@ -9,7 +9,7 @@ from .ledger_events import MAX_EVENT_WIRE_BYTES
 ID = r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}'
 SOURCE = '/bridge/v1'
 NODE = '/bridge/node/v1'
-EVENTS = re.compile(SOURCE + rf'/tasks/({ID})/harness-events\?after=(0|[1-9][0-9]{{0,15}})&limit=([1-8])')
+EVENTS = re.compile(SOURCE + rf'/tasks/({ID})/harness-events\?after=(0|[1-9][0-9]{{0,15}})&limit=([1-8])(?:&format=(v1|v2))?')
 
 
 class LedgerHTTP:
@@ -48,8 +48,8 @@ class LedgerHTTP:
                 return store.capabilities(scope)
             match = EVENTS.fullmatch(path)
             if match:
-                task, after, limit = match.groups()
-                return store.harness_events(scope, task, after=int(after), limit=int(limit))
+                task, after, limit, format = match.groups()
+                return store.harness_events(scope, task, after=int(after), limit=int(limit), format=format or 'v1')
             match = re.fullmatch(SOURCE+rf'/tasks/by-origin/({ID})', path)
             if match:
                 return store.get_task_by_origin(scope, match[1])

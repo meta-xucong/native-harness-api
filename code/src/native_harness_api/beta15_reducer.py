@@ -125,18 +125,21 @@ class SessionReducer:
     def __init__(self, session_id, *, deadline, max_events=256, max_bytes=262144, clock=time.monotonic, on_event=None):
         self.session_id=text(session_id)
         check(type(deadline) in (float,int) and math.isfinite(deadline))
-        check(type(max_events) is int and 0<max_events<=4096)
-        check(type(max_bytes) is int and 0<max_bytes<=4*1024*1024)
+        check(type(max_events) is int and 0<max_events<=65536)
+        check(type(max_bytes) is int and 0<max_bytes<=64*1024*1024)
         check(callable(clock));self.clock=clock;self._last_now=None
         self.deadline=deadline;self.max_events=max_events;self.max_bytes=max_bytes
         self.run_id=None;self.message_id=None;self.outcome='pending';self.fault=None
         self.terminal_reason=None;self.cancel_requested=False;self.insert_acknowledged=False
         self.failed_update_kind = None
-        self._buffer=[];self._events=0;self._bytes=0;self._messages={};self._terminal=False
+        self._buffer=[];self._events=0;self._bytes=0;self._messages={};self._message_bytes={};self._terminal=False
         self._error_seen=False
         check(on_event is None or callable(on_event))
         self._on_event=on_event;self._emitted_events=0
         self._text_bytes=0
+        self._snapshot_emit_interval=0.5
+        self._last_snapshot_emit=None
+        self._snapshot_pending=False
         self._emitting=False
 
     def _emit(self, event):
@@ -165,12 +168,39 @@ class SessionReducer:
 
 
     def _set_message(self, mid, value):
-        # Input accounting includes metadata/replacements; final logical text has
-        # a separate UTF-8 limit that larger source-wire budgets cannot enlarge.
-        size=self._text_bytes-len(self._messages.get(mid,'').encode('utf8'))+len(value.encode('utf8'))
+        # Keep ACP chunks as pieces. Joining the cumulative answer for every
+        # token is quadratic for long, finely chunked WorkBuddy responses.
+        encoded_size=len(value.encode('utf8'))
+        size=self._text_bytes-self._message_bytes.get(mid,0)+encoded_size
         if size>262144:
             self._fail('TEXT_OVERFLOW');return
-        self._messages[mid]=value;self._text_bytes=size
+        self._messages[mid]=[value];self._message_bytes[mid]=encoded_size;self._text_bytes=size
+
+    def _append_message(self, mid, value):
+        encoded_size=len(value.encode('utf8'))
+        size=self._text_bytes+encoded_size
+        if size>262144:
+            self._fail('TEXT_OVERFLOW');return False
+        self._messages.setdefault(mid,[]).append(value)
+        self._message_bytes[mid]=self._message_bytes.get(mid,0)+encoded_size
+        self._text_bytes=size
+        return True
+
+    def _combined_text(self):
+        return ''.join(part for pieces in self._messages.values() for part in pieces)
+
+    def _snapshot(self, *, force=False):
+        if self._on_event is None:
+            self._snapshot_pending=False
+            return
+        self._snapshot_pending=True
+        now=self._last_now
+        if (not force and self._last_snapshot_emit is not None
+                and now-self._last_snapshot_emit < self._snapshot_emit_interval):
+            return
+        self._emit({'type':'text_snapshot','text':self._combined_text()})
+        self._last_snapshot_emit=now
+        self._snapshot_pending=False
 
     def _fail(self, code):
         if self.fault is None:self.fault=code
@@ -248,8 +278,17 @@ class SessionReducer:
             content=update.get('content');check(type(content) is dict)
             if content.get('type')=='text':
                 value=content.get('text');check(type(value) is str)
-                self._set_message(mid,self._messages.get(mid,'')+value)
-                self._emit({'type':'text_snapshot','text':''.join(self._messages.values())})
+                was_tail = mid not in self._messages or next(reversed(self._messages)) == mid
+                if self._append_message(mid,value) and value:
+                    if was_tail:
+                        if self._snapshot_pending:
+                            # Once an earlier message changed, hold subsequent
+                            # deltas until a rate-limited snapshot rebases them.
+                            self._snapshot()
+                        else:
+                            self._emit({'type':'text_delta','text':value})
+                    else:
+                        self._snapshot()
             else:self._fail('UNSUPPORTED_CONTENT')
         elif kind=='agent_message':
             check(not self._terminal);mid=text(update.get('messageId'))
@@ -262,7 +301,7 @@ class SessionReducer:
                     check(type(content) is dict and content.get('type')=='text' and type(content.get('text')) is str)
                     parts.append(content['text'])
                 self._set_message(mid,''.join(parts))
-                self._emit({'type':'text_snapshot','text':''.join(self._messages.values())})
+                self._snapshot()
         elif kind==ERROR_UPDATE:
             check(not self._terminal)
             error=update.get('error')
@@ -279,13 +318,14 @@ class SessionReducer:
             check(type(reason) is str)
             if self._terminal:
                 check(reason==self.terminal_reason);return
+            if self._snapshot_pending:self._snapshot(force=True)
             self._terminal=True;self.terminal_reason=reason
             if reason=='cancelled':self.outcome='cancelled'
             elif reason==ERROR_UPDATE:
                 error=meta.get('codebuddy.ai/error')
                 check(self._error_seen or type(error) is dict and type(error.get('code')) is str and type(error.get('message')) is str)
                 self.outcome='failed'
-            elif reason in ('end_turn','refusal') and not self._error_seen and ''.join(self._messages.values()).strip():self.outcome='succeeded'
+            elif reason in ('end_turn','refusal') and not self._error_seen and self._combined_text().strip():self.outcome='succeeded'
             else:self._fail('UNCONFIRMED_TERMINAL')
             if not self.fault:
                 self._emit({'type':'native_status','state':state,'stop_reason':reason})
@@ -296,5 +336,5 @@ class SessionReducer:
         return {'outcome':self.outcome,'insert_acknowledged':self.insert_acknowledged,
                 'terminal_observed':self._terminal,'terminal_reason':self.terminal_reason,
                 'fault':self.fault,'cancel_requested':self.cancel_requested,
-                'text':''.join(self._messages.values()),'usage':{'state':'unknown'},
+                'text':self._combined_text(),'usage':{'state':'unknown'},
                 'liveness':'unknown','retry_safe':False}

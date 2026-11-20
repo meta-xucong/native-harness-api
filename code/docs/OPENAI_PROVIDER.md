@@ -10,7 +10,7 @@
 
 - 本机保留 `windows-node.json` 与 `deployment-identities.json`，使用原 Node 单槽及任务目录。
 - 服务端配置 `bridge.json`、`facade.json`；`openai-provider.json` 是无秘密的操作说明，**不是 Sub2API 账号导入文件**。
-- 新 Facade 是 `ingress:"openai"`、`wait_seconds:180`；owner 是固定 provider 资源域，不是终端用户。缺省 ingress 的旧 Facade 仍走原私有合同。
+- 新 Facade 是 `ingress:"openai"`、默认 `wait_seconds:2700`（45 分钟，上限 7200 秒）；owner 是固定 provider 资源域，不是终端用户。新生成的 WorkBuddy target 执行上限默认为2400秒（40分钟，最大3600）；Codex和旧非Provider配置仍为120秒。缺省 ingress 的旧 Facade 仍走原私有合同及 10 秒默认等待。
 - 所有准入默认关闭。账号/官方资产/模型绑定由已有本机流程核验；生成文件不会部署、创建密钥或调用模型。
 
 已有服务器可由操作者为同一 source/ledger/owner/binding 配置另一个普通 Facade 入口，不把 source/owner/ledger 换掉当作恢复。旧专用操作的 key 映射不同，仍通过原入口恢复。不要运行第二个 Node 操作同一资源域。
@@ -28,7 +28,7 @@ PYTHONPATH=src python -m native_harness_api.runtime facade --config /operator/pa
 
 配置示例为 `code/examples/openai-provider-facade.example.json`。必须复制自己已生成且三方一致的绑定，不把示例 model/binding 当成真实型号。Bridge 的 `accepting_new_tasks` 与 `harness.accepting_new`、Facade 的 `accepting_new` 由操作者在准备好后显式打开，Node 沿用原配置及本机授权。不要改 production/多槽限制。
 
-Facade 只监听 `127.0.0.1:8790`。使用既有反向代理提供 HTTPS，流式时关闭代理缓冲，并使请求/读取超时大于观察预算。**Sub2API 容器的 127.0.0.1 通常不是宿主机**，Base URL 必须从该容器可达。旧 `facade-sidecar.example.yaml` / 三仓源码包是专用渠道历史方案，不是本普通入口的必需配置。
+Facade 只监听 `127.0.0.1:8790`。使用既有反向代理提供 HTTPS，流式时关闭代理缓冲。完整响应预算默认45分钟、允许配置至2小时；调用端和中间层必须维持连接覆盖该预算。流式空闲时 Provider 每15秒发注释保活，代理读取空闲超时需大于此间隔。观察预算到期只停止 HTTP 等待，不取消已经受理的任务。普通 Sub2API 不透传 `Idempotency-Key`，超时后不要直接重发；先查原任务，不能依靠换 key 恢复。**Sub2API 容器的 127.0.0.1 通常不是宿主机**，Base URL 必须从该容器可达。旧 `facade-sidecar.example.yaml` / 三仓源码包是专用渠道历史方案，不是本普通入口的必需配置。
 
 ## 原生 Sub2API 管理界面
 
@@ -57,9 +57,11 @@ Facade 只监听 `127.0.0.1:8790`。使用既有反向代理提供 HTTPS，流�
 
 支持 n缺省或1；stream缺省/false返回JSON。未知参数、system/developer、多轮、tools、图片/音频、采样参数返回400，不静默忽略。`/v1/responses`为404。
 
-原生 Sub2API会自动加入 `stream_options.include_usage=true`，Native接受它，但真实完整用量仍unknown，**不会输出伪造的usage或零token**。Sub2API当前内部会把缺失计量记为零值；它不是Native测量证据，也不代表已具备准确计费。
+原生 Sub2API会自动加入 `stream_options.include_usage=true`，Native接受它，但真实完整用量仍unknown，**不会输出伪造的usage或零token**。从流式请求切换到同键 `stream:false` 权威恢复时，可以保留这一选项；Provider 忽略它并回读同一结果。Sub2API当前内部会把缺失计量记为零值；它不是Native测量证据，也不代表已具备准确计费。
 
-SSE是标准choices.delta追加投影，不是厂商原始token流。快照缩短/改写或最终不一致时返回`NATIVE_STREAM_REWRITE_REQUIRED`错误然后关闭，无finish_reason、usage或[DONE]。终态验证成功才输出stop与[DONE]。心跳/状态只在注释中，普通SDK可能不显示；工具审批仍在本机，不会自动放行。原生Sub2API可能追加截断错误，不应把EOF或临时文字当完整成功。
+下游请求必须带`stream:true`才会获得SSE；请求`stream:false`仍返回JSON，Provider不会强制改变OpenAI响应形状。WorkBuddy 对尾部追加内容发 v2 `text_delta`，经 Bridge 增量事件页投影成标准`choices.delta`；发生更正时使用完整`text_snapshot`，仍执行前缀检查。事件到达后，Provider每250ms观察一次并输出；无新正文时最多每15秒发注释保活。它不是厂商原始token流。Native 每任务最多保存4096条、16 MiB事件，事件存储总量64 MiB；ACP读取最多65536帧/64 MiB，单帧262144字节；最终文本仍有262144 UTF-8字节上限。Native reducer避免每个小chunk反复拼接整段文本，事件泵会合并尚未发送的相邻增量。执行配置默认40分钟，上限60分钟；Provider默认观察45分钟，最大2小时。客户端断线或观察等待结束不会取消/重发任务，同一幂等键可只读恢复。上述都是明确的有限预算，不代表任意高频输出都保证持续30分钟。快照缩短/改写或最终不一致时返回`NATIVE_STREAM_REWRITE_REQUIRED`错误然后关闭，无finish_reason、usage或[DONE]。终态验证成功才输出stop与[DONE]。心跳/状态只在注释中，普通SDK可能不显示；工具审批仍在本机，不会自动放行。原生Sub2API可能追加截断错误，不应把EOF或临时文字当完整成功。
+
+当已流出的 `choices.delta.content` 在权威终态被归类为 refusal（最终 `content:null`、另有 `refusal`）时，append-only 流无法改回 refusal 字段；此情况明确以 `NATIVE_STREAM_REWRITE_REQUIRED` 且无 `[DONE]` 结束，同一幂等键改用 `stream:false` 读取权威拒答。尚未流出文本的拒答可正常输出 refusal 字段。
 
 ## 重试与恢复限制必须保留
 

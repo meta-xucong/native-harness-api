@@ -49,6 +49,14 @@ class NativeLedger(HarnessMixin):
             row = con.execute('SELECT ledger_instance,source,workspace,node,executor FROM harness_instance WHERE singleton=1').fetchone()
             if row is None or tuple(row) != ledger_identity(config):
                 raise ValueError('Native ledger deployment identity mismatch')
+            con.execute('BEGIN IMMEDIATE')
+            try:
+                if 'text_bytes' not in {item[1] for item in con.execute('PRAGMA table_info(harness_event_state)')}:
+                    con.execute('ALTER TABLE harness_event_state ADD COLUMN text_bytes INTEGER')
+                con.commit()
+            except BaseException:
+                con.rollback()
+                raise
 
     @classmethod
     def initialize(cls, path, config, *, populate=None, clock=time.time):
@@ -117,6 +125,7 @@ class NativeLedger(HarnessMixin):
             presence = self._harness_presence(con, *self._scope(scope), cfg.node_id, cfg.executor_instance)
         accepting = bool(cfg.accepting_new and active == 0 and presence and presence['state']=='available')
         return {'schema_version': '1', 'harness_contract': CONTRACT, 'ledger_instance': cfg.ledger_instance,
+                'native_event_upload_versions': [1, 2], 'native_event_read_formats': ['v1', 'v2'],
                 'harness_admission': {'accepting_new_tasks': accepting, 'max_physical_slots': 1,
                                       'synthetic_only': cfg.execution_mode=='synthetic'},
                 'queue': {'active_tasks': active, 'max_queued_tasks': 1}}

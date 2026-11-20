@@ -1,8 +1,11 @@
-# 双协议实时流与原生事件合同
+# 增量实时流与原生事件合同
 
-标准路径不再使用 buffered-final SSE。缺省 openai-append-v1 将可追加的原生快照
-映射为受限 OpenAI choices.delta；显式选择 native-events-v1 才输出完整快照及状态。
-这不是原始模型 token 流，也不代表完整 OpenAI API 兼容。
+标准路径不再使用 buffered-final SSE。当前 OpenAI Provider 只提供 openai-append-v1，
+将 WorkBuddy 的 v2 追加事件映射为受限 OpenAI choices.delta；发生更正时仍通过完整快照检测改写。
+`native-events-v1/v2` 是 Bridge/Native Ledger 的内部持久事件合同，不是可选的外部 SSE 模式。
+OpenAI Provider 不支持 `X-Native-Stream-Protocol`；显式发送该头会返回
+`NATIVE_STREAM_PROTOCOL_UNSUPPORTED`。这不是原始模型 token 流，也不代表
+完整 OpenAI API 兼容。
 只支持既有单可信用户、未知用量不收费、固定模型绑定和唯一 Bridge 账本边界。
 未验证真实账号，不以离线事件测试宣称实际 WorkBuddy 行为已验收。
 
@@ -10,6 +13,7 @@
 
 Node 只发布经官方 prompt ACK 归属核验后的 root 消息投影：
 
+- `text_delta {text}`（内部事件上传 v2）：仅表示新增的 root 文本，按序直接追加。
 - `text_snapshot {text}`：**替换**全部已显示的 root 文本，可缩短、覆盖或清空。
   并非 append，不可把每次快照再次拼接。消息更正是事实，不是失败重生成。
 - `native_status {state, stop_reason?}`：running / requires_action / idle / unknown。
@@ -18,6 +22,17 @@ Node 只发布经官方 prompt ACK 归属核验后的 root 消息投影：
 - Bridge 另按真实账本事务写 `task_status {outcome,liveness,code?}` 和唯一
   `task_terminal`。只有终态事件经 Facade 重新读取、验证同任务的原生完成证据，
   才投影为 `completion`（完整受限 Chat Completion）或 `task_error {code,status}`。
+
+Node 上传显式携带 `event_schema_version: 2`。Bridge/Native Ledger v2 源读取使用
+`?format=v2` 并返回 `native-events-v2`；它可同时读取旧任务中的快照行。默认 v1 读取
+保持历史合同；若任务包含 v2 delta，v1 请求明确返回 `event_schema_upgrade_required`，
+不会把长 delta 历史展开成重复的大快照。旧 v1 任务仍可按原 ID 和游标回读。
+
+尾部文本追加立即作为 delta 入队；连续 delta 保留为分段，只在发布时合并一次，避免
+慢 Bridge 下对每个小片段反复复制累计前缀。非尾部 messageId 更正以最多每 0.5 秒一次的
+速率发布最新完整文本，期间暂存增量，并在终态前强制刷新。Bridge、Native Ledger 和
+Provider 同时限制增量累积后的 UTF-8 正文不超过 262144 字节；单条合法 delta 不会绕过
+整条回复上限。
 
 所有事件的 seq 来自 Bridge 持久日志，按任务连续递增。原始工具/凭据/路径字段、任意
 vendor对象及非本任务消息不直接透传；模型输出正文不保证自动脱敏，仍可能包含用户
@@ -50,34 +65,29 @@ Bridge `GET /bridge/v1/tasks/{task_id}/harness-events?after=N&limit=8` 为不授
 才发送结束帧及 `[DONE]`。缩短、改写或最终不一致时发送
 `NATIVE_STREAM_REWRITE_REQUIRED` 标准 error 后关闭，不发送成功终止帧。
 已显示文本只是临时内容，错误后需原 Key/正文/Idempotency-Key 改 `stream:false`
-恢复权威结果，不自动重生任务。切换 stream:false 时须移除显式
-X-Native-Stream-Protocol 头，否则返回 STREAM_PROTOCOL_REQUIRES_STREAM。普通 SDK 需显式提供稳定幂等头，建议关闭自动重试。
+恢复权威结果，不自动重生任务。若请求携带 `Last-Event-ID` 或
+`X-Native-Stream-Protocol`，恢复时移除这两个观察头；受支持的
+`stream_options.include_usage` 可以保留，非流式恢复会忽略该选项。普通 SDK 需显式提供稳定幂等头，建议关闭自动重试。
+若原生文本已作为 content delta 发出，而终态才将同一轮归类为 refusal（权威 completion
+为 `content:null` + `refusal`），append-only OpenAI 流无法回头重分类；Provider 会发
+`NATIVE_STREAM_REWRITE_REQUIRED` 且不发 `[DONE]`。用同一幂等键改成 `stream:false` 可读到
+权威 refusal。未提前发出内容的拒答仍按标准 refusal 字段结束。
 标准流的任务状态仅为 SSE 注释，普通 SDK 通常忽略，不能宣称它显示审批/unknown。
 标准流只允许 `Last-Event-ID:0` 从头只读恢复；正游标在准入前拒绝。
-未知 usage 不造假，stream_options 不支持，仍仅单 user 纯文本。
+未知 usage 不造假；只接受 `stream_options.include_usage` 开关，但不会输出伪造或未知的 usage 数值。仍仅支持单 user 纯文本。
 
-需要完整原生状态、快照更正或正游标恢复时，显式发送请求头
-`X-Native-Stream-Protocol: native-events-v1`，响应
-`Content-Type: text/event-stream` 与 `X-Native-Stream-Mode: native-events-v1`。
-以下命名事件和正游标规则仅适用于此显式模式。
-每条 durable 事件编码成 `id: seq`、`event: type`、`data: JSON(data)`，立即 flush。
-内容以 text_snapshot 和最终 completion 的完整结果为权威；不发送伪造 token delta
-或 usage。不要把此流交给仅认识 OpenAI choices.delta 的客户端。
+当前 Provider 的普通 SSE 只支持 OpenAI `choices.delta`。它不输出命名原生事件、正游标回放
+或原生审批状态；这些事实目前保存在内部事件账本中。`Last-Event-ID:0` 只允许标准 OpenAI
+流从头只读观察既有同键任务；正游标拒绝。普通 EOF 仍不等于成功。
 
-客户端收到事件并应用后保存其 id。重连必须保持同 Key、同正文、同
-Idempotency-Key，携带 `Last-Event-ID`。即使该头为0也禁止创建缺失任务；丢失游标时应带 Last-Event-ID:0。
-不带该头的新HTTP请求会重新检查准入，仍由原操作键与Bridge唯一任务去重，
-不等于执行只读恢复。
-首次请求之后的内部观察一律禁止准入；已受理错误或断线不能切号/换键重生。
-重复连接可能重放客户端尚未确认的事件，客户端按 id 去重。传输不能保证客户端
-网络收包 exactly-once，但账本不因此产生第二次执行。
-
-`: observing` 为连接保活注释，不代表 WorkBuddy 正在产出。
-`observation_error {code,status,task_cancelled:false}` 不带 id，仅表示本次观察中断。
-`observation_end {reason:"terminal_cursor_reached"}` 不带 id，表示已读到终态游标；
-当从最终 id 恢复时不会再次复制 completion。普通 EOF 不等于成功。
-
-总观察预算为 standard_wait_seconds（stream模式须1–300秒，默认180）；单次
-HTTP写最多5秒且不超过总/请求deadline。断开只停止观察，不取消原生任务。
+普通 OpenAI Provider 的观察等待默认 2700 秒（45 分钟），可配置到 7200 秒；
+WorkBuddy 执行预算默认 2400 秒（40 分钟），上限 3600 秒。等待超时或断开只停止观察，
+不取消或重发原生任务；同一幂等键用于只读恢复。ACP 接收仍有界为最多 65536 帧、
+64 MiB 原始 stdout 和每帧 262144 字节；Native 任务事件上限为 4096 条、16 MiB，
+全局事件存储 64 MiB，文本输出仍受 262144 UTF-8 字节限制。这些有限预算不保证任意
+高频流必能持续到 30 分钟，超限必须明确失败并保留未知/失败语义。相邻文本 delta 会合并，
+上游 SFE 与 Facade 事件游标都有限速率；正常流式内容会分批及时到达，但不是逐个 ACP 帧
+原样转发，也不能保证任意速率的持续流。
+单次 HTTP 写最多5秒且不超过总/请求deadline。断开只停止观察，不取消原生任务。
 审批等待、unknown活性可通过状态事件及时看到；本流不替用户审批或宣称已停止。
 反向代理必须禁用缓冲并支持SSE；不支持有界流写的transport拒绝准入。

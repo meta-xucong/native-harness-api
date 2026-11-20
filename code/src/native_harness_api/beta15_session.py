@@ -24,7 +24,7 @@ class FrameDecodeError(ContractError):
 
 def decode_frame(raw: bytes, maximum=262144):
     """Decode one bounded complete UTF-8 JSON object, rejecting duplicate keys."""
-    check(type(maximum) is int and 0 < maximum <= 4 * 1024 * 1024)
+    check(type(maximum) is int and 0 < maximum <= 64 * 1024 * 1024)
     if type(raw) is not bytes or len(raw) > maximum:
         raise FrameDecodeError('invalid_frame_structure')
 
@@ -71,8 +71,8 @@ class SessionCoordinator:
         check(type(deadline) in (int, float) and math.isfinite(deadline))
         check(callable(clock))
         check(on_event is None or callable(on_event))
-        check(type(reducer_max_events) is int and 0 < reducer_max_events <= 4096)
-        check(type(reducer_max_bytes) is int and 0 < reducer_max_bytes <= 4*1024*1024)
+        check(type(reducer_max_events) is int and 0 < reducer_max_events <= 65536)
+        check(type(reducer_max_bytes) is int and 0 < reducer_max_bytes <= 64*1024*1024)
         self._reducer_max_events, self._reducer_max_bytes = reducer_max_events, reducer_max_bytes
         self._on_event = on_event
         self.deadline, self.clock = deadline, clock

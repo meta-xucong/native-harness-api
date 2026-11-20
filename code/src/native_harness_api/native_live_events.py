@@ -11,16 +11,20 @@ import math
 import time
 import threading
 
-MAX_EVENTS = 512
+MAX_EVENTS = 4096
 MAX_BYTES = 16 * 1024 * 1024
 MAX_EVENT_BYTES = 6 * 262144 + 4096
+MAX_RECEIVED_EVENTS = 65536
+MAX_TEXT_BYTES = 262144
 
 
 def checked_event(event):
     if type(event) is not dict:
         raise ValueError('LIVE_EVENT_INVALID')
-    if event.get('type') == 'text_snapshot':
-        if set(event) != {'type', 'text'} or type(event['text']) is not str or len(event['text'].encode('utf8')) > 262144:
+    if event.get('type') in ('text_snapshot', 'text_delta'):
+        if (set(event) != {'type', 'text'} or type(event['text']) is not str
+                or (event['type'] == 'text_delta' and not event['text'])
+                or len(event['text'].encode('utf8')) > MAX_TEXT_BYTES):
             raise ValueError('LIVE_EVENT_INVALID')
     elif event.get('type') == 'native_status':
         if (not {'type', 'state'} <= set(event) <= {'type', 'state', 'stop_reason'} or
@@ -34,6 +38,40 @@ def checked_event(event):
     if len(raw) > MAX_EVENT_BYTES:
         raise ValueError('LIVE_EVENT_LIMIT')
     return json.loads(raw), len(raw)
+
+
+class _QueuedEvent:
+    __slots__ = ('event', 'size', 'parts', 'text_bytes', 'queued_bytes')
+
+    def __init__(self, event, size):
+        self.event, self.size, self.queued_bytes = event, size, size
+        if event['type'] in ('text_snapshot', 'text_delta'):
+            self.parts = [event['text']]
+            self.text_bytes = len(event['text'].encode('utf8'))
+        else:
+            self.parts = None
+            self.text_bytes = 0
+
+    def materialize(self):
+        if self.parts is None:
+            return self.event, self.size
+        return checked_event({'type': self.event['type'], 'text': ''.join(self.parts)})
+
+
+def _coalesce_text(previous, current):
+    before_type, after_type = previous.event['type'], current.event['type']
+    if after_type == 'text_snapshot':
+        return current
+    text_bytes = previous.text_bytes + current.text_bytes
+    if text_bytes > MAX_TEXT_BYTES:
+        return None
+    previous.event = {'type': 'text_snapshot' if before_type == 'text_snapshot' else 'text_delta', 'text': ''}
+    previous.parts.extend(current.parts)
+    previous.text_bytes = text_bytes
+    previous.queued_bytes += current.queued_bytes
+    # The eventual wire size is calculated once, when this queued event is sent.
+    previous.size = 0
+    return previous
 
 
 class LiveEventPump:
@@ -68,15 +106,22 @@ class LiveEventPump:
             with self.condition:
                 if self.failed.is_set() or self.closed.is_set():
                     return False
-                if self.received >= 4096 or self.count >= MAX_EVENTS or self.bytes >= MAX_BYTES:
+                if self.received >= MAX_RECEIVED_EVENTS or self.count >= MAX_EVENTS or self.bytes >= MAX_BYTES:
                     raise ValueError()
-                if self.queue and event['type'] == self.queue[-1][0]['type'] == 'text_snapshot':
-                    self.queue[-1] = (event, size)
-                    self.coalesced += 1
+                if (self.queue and event['type'] in ('text_delta', 'text_snapshot')
+                        and self.queue[-1].event['type'] in ('text_delta', 'text_snapshot')):
+                    merged = _coalesce_text(self.queue[-1], _QueuedEvent(event, size))
+                    if merged is None:
+                        if len(self.queue) >= 64:
+                            raise ValueError()
+                        self.queue.append(_QueuedEvent(event, size))
+                    else:
+                        self.queue[-1] = merged
+                        self.coalesced += 1
                 else:
                     if len(self.queue) >= 64:
                         raise ValueError()
-                    self.queue.append((event, size))
+                    self.queue.append(_QueuedEvent(event, size))
                 self.received += 1
                 self.condition.notify_all()
                 return True
@@ -98,13 +143,15 @@ class LiveEventPump:
                                 return
                             self.condition.wait(.02)
                             continue
-                        event, size = self.queue[0]
+                        queued = self.queue[0]
+                        event = queued.event
                         delay = self.next_snapshot - time.monotonic()
                         # A state barrier or final flush must not overtake text.
-                        if (event['type'] == 'text_snapshot' and len(self.queue) == 1
+                        if (event['type'] in ('text_delta', 'text_snapshot') and len(self.queue) == 1
                                 and not self.closed.is_set() and delay > 0):
                             self.condition.wait(min(delay, .1))
                             continue
+                        event, size = queued.materialize()
                         if self.count >= MAX_EVENTS or self.bytes + size > MAX_BYTES:
                             raise ValueError()
                         self.queue.popleft()
@@ -115,8 +162,8 @@ class LiveEventPump:
                 if self.publish(seq, event) is not True:
                     raise ValueError()
                 self.accepted = seq
-                if event['type'] == 'text_snapshot':
-                    self.next_snapshot = time.monotonic() + min(1., max(.1, size / self.byte_rate, 1 / self.event_rate))
+                if event['type'] in ('text_delta', 'text_snapshot'):
+                    self.next_snapshot = time.monotonic() + min(1., max(.1, queued.queued_bytes / self.byte_rate, 1 / self.event_rate))
         except Exception:
             self.failed.set()
 

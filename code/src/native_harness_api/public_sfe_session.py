@@ -175,10 +175,10 @@ class PublicSfeSession:
 
     RETAIN_LATE_SESSION_FOR_CLOSE = False
 
-    def __init__(self, *, deadline, expected_account_digest, clock=time.monotonic, max_frames=4096,
-                 max_bytes=4 * 1024 * 1024, on_event=None):
-        check(type(max_frames) is int and 0 < max_frames <= 4096)
-        check(type(max_bytes) is int and 0 < max_bytes <= 4 * 1024 * 1024)
+    def __init__(self, *, deadline, expected_account_digest, clock=time.monotonic, max_frames=65536,
+                 max_bytes=64 * 1024 * 1024, on_event=None):
+        check(type(max_frames) is int and 0 < max_frames <= 65536)
+        check(type(max_bytes) is int and 0 < max_bytes <= 64 * 1024 * 1024)
         check(type(expected_account_digest) is str and re.fullmatch(r'[0-9a-f]{64}', expected_account_digest) is not None)
         self.expected_account_digest = expected_account_digest
         self.coordinator = SessionCoordinator(deadline=deadline, clock=clock, on_event=on_event,

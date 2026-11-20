@@ -4,7 +4,9 @@ from .contracts import (MAX_RESULT_BYTES, MAX_RESULT_WIRE_BYTES, canonical,
                         checked_task, completion, digest)
 from .errors import ChannelError
 
-SCHEMA = "native-events-v1"
+SCHEMA_V1 = "native-events-v1"
+SCHEMA_V2 = "native-events-v2"
+SCHEMA = SCHEMA_V1
 MAX_SEQUENCE = 9007199254740991
 
 
@@ -32,7 +34,8 @@ def project_events(page, task, identity, request_digest, frozen_binding, bridge,
         raise ChannelError("BRIDGE_INVALID_EVENTS")
     if (not isinstance(page, dict) or set(page) != {"schema_version", "remote_task_id", "events",
                                                    "next_cursor", "has_more", "terminal_seq"}
-            or page["schema_version"] != SCHEMA or page["remote_task_id"] != task["remote_task_id"]
+            or page["schema_version"] not in (SCHEMA_V1, SCHEMA_V2)
+            or page["remote_task_id"] != task["remote_task_id"]
             or not _integer(page["next_cursor"]) or page["next_cursor"] < cursor
             or type(page["has_more"]) is not bool or not isinstance(page["events"], list)
             or len(page["events"]) > 8):
@@ -51,13 +54,19 @@ def project_events(page, task, identity, request_digest, frozen_binding, bridge,
         if kind == "text_snapshot":
             if set(data) != {"text"} or not isinstance(data["text"], str) or len(data["text"].encode()) > MAX_RESULT_BYTES:
                 invalid()
+        elif kind == "text_delta":
+            if (page["schema_version"] != SCHEMA_V2 or set(data) != {"text"}
+                    or not isinstance(data["text"], str) or not data["text"]
+                    or len(data["text"].encode()) > MAX_RESULT_BYTES):
+                invalid()
         elif kind == "native_status":
             if (not {"state"} <= set(data) or not set(data) <= {"state", "stop_reason"}
                     or not isinstance(data["state"], str) or data["state"] not in {"running", "requires_action", "idle", "unknown"}):
                 invalid()
             if "stop_reason" in data:
                 if (not isinstance(data["stop_reason"], str)
-                        or data["stop_reason"] not in {"end_turn", "refusal", "cancelled", "_codebuddy.ai/error"}):
+                        or data["stop_reason"] not in {"end_turn", "refusal", "cancelled", "_codebuddy.ai/error"}
+                        or data["state"] != "idle"):
                     invalid()
         elif kind == "task_status":
             if not _status(data):

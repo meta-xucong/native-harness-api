@@ -13,6 +13,8 @@
 - `windows_data_dir`: 本执行资源原来的 Node control 目录。迁移时必须原样沿用，不能换目录解除未知任务。
 - `targets`: 1 至 32 个 `{recipe, binding, assets_root}` 对象。不同 Harness 不是不同 Node。
 
+普通 OpenAI Provider 新配置的 `windows-node.json` 会仅为 WorkBuddy target 生成 `target_execution_timeouts`，默认 2400 秒；Codex 及旧非 Provider 配置继续使用全局 `execution_timeout:120`。每个 WorkBuddy target 可在配置中单独调至最多3600秒。Facade 的普通 OpenAI 观察等待默认2700秒、最多7200秒；这是HTTP观察时间，不取消超时前已接受的任务。实时反馈沿用现有有界路径，快速快照会合并；当前 Native/Bridge 帧和事件上限不保证高频逐帧输出覆盖整个执行时限。
+
 每个 target 的 `recipe` 使用 `native_harness_api.harness_registry.make_recipe` 构造，`binding` 使用 `binding_for(recipe).wire()` 得到。生成器验证完整配方与四字段 Binding 的精确对应，不按 alias 或 model 显示名猜测执行目标。
 
 `profile_path`、`profile_id`、`account_fingerprint` 必须来自本工具创建且用户确认身份后的本机 profile 元数据，不能猜测或使用示例指纹。新 `codex.user-cli.v1` 的 profile 是本工具自己的 sidecar，不是已有 `CODEX_HOME`。WorkBuddy 由受控 profile 的目录身份及 `expected_account_digest` 提供；Codex 由自己的受控 profile 和公开 account/read 身份确认提供。不要读取、复制或粘贴原生 `auth.json`、token 或账户密码。正常 token 刷新不改配方；重新认证或切账号创建新的 profile ID，再生成新的 Binding。

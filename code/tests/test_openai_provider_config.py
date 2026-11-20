@@ -33,8 +33,10 @@ class OpenAIProviderConfigTests(unittest.TestCase):
         self.assertEqual(bridge['harness']['allowed_owners'], [facade['owner']])
         self.assertEqual(facade['bindings'], bridge['harness']['bindings'])
         self.assertEqual([t['binding'] for t in node['targets']], facade['bindings'])
-        self.assertEqual(facade['ingress'], 'openai'); self.assertEqual(facade['wait_seconds'], 180)
+        self.assertEqual(facade['ingress'], 'openai'); self.assertEqual(facade['wait_seconds'], 2700)
         self.assertNotIn('ingress', node)
+        self.assertEqual(node['execution_timeout'], 120)
+        self.assertEqual(node['target_execution_timeouts'], {'workbuddy-test': 2400})
         self.assertFalse(facade['accepting_new']); self.assertFalse(node['accepting_new'])
         self.assertFalse(bridge['harness']['accepting_new']); self.assertFalse(bridge['accepting_new_tasks'])
         hints = plan['openai-provider.json']
@@ -51,6 +53,7 @@ class OpenAIProviderConfigTests(unittest.TestCase):
         plan = build_plan(old, self.ids)
         self.assertIn('sub2api.native-harness.yaml', plan); self.assertNotIn('openai-provider.json', plan)
         self.assertNotIn('ingress', plan['facade.json'])
+        self.assertNotIn('target_execution_timeouts', plan['windows-node.json'])
         self.assertEqual(plan['facade.json']['owner'], ['user-7', 'key-9'])
         self.assertEqual(NativeFacadeConfig.from_value(plan['facade.json']).ingress, 'native')
 
@@ -59,11 +62,14 @@ class OpenAIProviderConfigTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 build_plan(dict(self.spec, **change), self.ids)
         value = build_plan(self.spec, self.ids)['facade.json']
-        self.assertEqual(NativeFacadeConfig.from_value(dict(value, wait_seconds=300)).wait_seconds, 300)
-        for change in ({'ingress':'other'}, {'wait_seconds':301}, {'wait_seconds':True},
+        self.assertEqual(NativeFacadeConfig.from_value(dict(value, wait_seconds=7200)).wait_seconds, 7200)
+        self.assertEqual(NativeFacadeConfig.from_value({k:v for k,v in value.items() if k != 'wait_seconds'}).wait_seconds, 2700)
+        for change in ({'ingress':'other'}, {'wait_seconds':7201}, {'wait_seconds':True},
                        {'wait_seconds':float('nan')}, {'ingress':'native', 'wait_seconds':31}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 NativeFacadeConfig.from_value(dict(value, **change))
+        native_default = {k:v for k,v in value.items() if k not in {'ingress', 'wait_seconds'}}
+        self.assertEqual(NativeFacadeConfig.from_value(native_default).wait_seconds, 10)
 
     def test_factory_uses_existing_environment_credentials_without_io(self):
         config = NativeFacadeConfig.from_value(build_plan(self.spec, self.ids)['facade.json'])
@@ -72,7 +78,7 @@ class OpenAIProviderConfigTests(unittest.TestCase):
         with patch.dict(sys.modules, {'native_harness_api.openai_provider':module}):
             self.assertEqual(config.facade(credentials), 'provider-fixture')
         args = module.OpenAIProvider.call_args
-        self.assertEqual(args.kwargs, {'wait_seconds':180, 'mode':'harness_local_trial'})
+        self.assertEqual(args.kwargs, {'wait_seconds':2700, 'mode':'harness_local_trial'})
         self.assertEqual(set(args.args[0]), {'provider-fixture-token'})
         self.assertEqual(next(iter(args.args[0].values())).owner, ('provider','source-fixture'))
         with self.assertRaises(ValueError): config.facade({})

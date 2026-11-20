@@ -16,6 +16,7 @@ from .public_sfe_adapter import DurableNativeAdapter
 class MultiHarnessConfig(RuntimeConfig):
     targets: tuple[ExecutionTarget, ...] = ()
     execution_timeout: float = 120
+    target_execution_timeouts: tuple[tuple[str, float], ...] = ()
     cleanup_timeout: float = 10
 
     @classmethod
@@ -27,10 +28,14 @@ class MultiHarnessConfig(RuntimeConfig):
         if any(k in data for k in ('binding', 'bindings', 'fake_mode', 'adapter')):
             raise ValueError('Native v2 uses targets, not legacy adapter settings')
         targets = parse_targets(data.pop('targets'))
+        timeouts = data.pop('target_execution_timeouts', {})
+        if type(timeouts) is not dict:
+            raise ValueError('Per-target execution timeouts must be an object')
         owner = data.pop('owner')
         if type(owner) is not list or len(owner) != 2:
             raise ValueError('One trusted owner required')
-        data.update(targets=targets, binding=targets[0].binding, owner=tuple(owner),
+        data.update(targets=targets, target_execution_timeouts=tuple(timeouts.items()),
+                    binding=targets[0].binding, owner=tuple(owner),
                     data_dir=Path(data['data_dir']))
         obj = cls(**data)
         obj.validate()
@@ -51,6 +56,14 @@ class MultiHarnessConfig(RuntimeConfig):
         for value, maximum in ((self.execution_timeout, 3600), (self.cleanup_timeout, 300)):
             if type(value) not in (int, float) or not 0 < value <= maximum:
                 raise ValueError('Invalid bounded native timeout')
+        targets = {target.binding.model_alias: target for target in self.targets}
+        seen = set()
+        for alias, value in self.target_execution_timeouts:
+            target = targets.get(alias)
+            if (target is None or (target.recipe['adapter_id'] != WORKBUDDY_SFE and target.recipe['adapter_id'] not in NODE_RELEASES)
+                    or alias in seen or type(value) not in (int, float) or not 0 < value <= 3600):
+                raise ValueError('Invalid per-target execution timeout')
+            seen.add(alias)
 
     def resolve(self, binding):
         target = next((t for t in self.targets if t.binding == binding), None)
@@ -58,6 +71,7 @@ class MultiHarnessConfig(RuntimeConfig):
             raise ValueError('Frozen execution target is not configured')
         recipe = target.recipe
         adapter_id = recipe['adapter_id']
+        execution_timeout = dict(self.target_execution_timeouts).get(binding.model_alias, self.execution_timeout)
         if adapter_id == WORKBUDDY_SFE or adapter_id in NODE_RELEASES:
             from .native_trial_runtime import NativeTrialConfig
             from .public_sfe_adapter import project_result, project_workbuddy_node_result
@@ -66,7 +80,7 @@ class MultiHarnessConfig(RuntimeConfig):
                 source=self.source, ledger_instance=self.ledger_instance,
                 bridge_url=self.bridge_url, binding=binding, owner=self.owner,
                 data_dir=profile / 'control', assets_root=Path(target.assets_root),
-                profile_root=profile, execution_timeout=self.execution_timeout,
+                profile_root=profile, execution_timeout=execution_timeout,
                 cleanup_timeout=self.cleanup_timeout,
                 workbuddy_node_adapter=adapter_id if adapter_id in NODE_RELEASES else None,
                 expected_profile_id=recipe['profile_id'],
@@ -75,7 +89,7 @@ class MultiHarnessConfig(RuntimeConfig):
         if recipe['adapter_id'] in ('codex.app-server.v1', 'codex.user-cli.v1'):
             from .codex_trial_runtime import invoke
             from .codex_session import project_result
-            return partial(invoke, target, execution_timeout=self.execution_timeout,
+            return partial(invoke, target, execution_timeout=execution_timeout,
                            cleanup_timeout=self.cleanup_timeout), project_result
         raise ValueError('Unsupported native adapter')
 

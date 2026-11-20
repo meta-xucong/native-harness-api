@@ -32,6 +32,7 @@ class NativeFacadeConfig:
         if mode == "harness_local_trial":
             if type(data.get("schema_version")) is not int or data.pop("schema_version") != 2:
                 raise ValueError("Explicit schema version 2 required")
+        data.setdefault('wait_seconds', 2700 if data.get('ingress', 'native') == 'openai' else 10)
         data["mode"] = mode
         parse_bindings(data, mode=mode)
         owner = data.pop('owner')
@@ -55,7 +56,7 @@ class NativeFacadeConfig:
             raise ValueError('Invalid admission or loopback port')
         if self.ingress not in {"native", "openai"}:
             raise ValueError("Unknown Facade ingress")
-        maximum_wait = 300 if self.ingress == "openai" else 30
+        maximum_wait = 7200 if self.ingress == "openai" else 30
         if type(self.wait_seconds) not in (int, float) or not 0 <= self.wait_seconds <= maximum_wait:
             raise ValueError('Invalid bounded wait')
         names = (self.source_token_env, self.facade_token_env)

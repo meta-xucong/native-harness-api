@@ -37,7 +37,7 @@ class UsageEvidence:
     """
     def __init__(self, *, max_records=512, max_events=4096):
         if (type(max_records) is not int or not 1 <= max_records <= 512
-                or type(max_events) is not int or not 1 <= max_events <= 4096):
+                or type(max_events) is not int or not 1 <= max_events <= 65536):
             raise ValueError('USAGE_EVIDENCE_LIMIT_INVALID')
         self.max_records, self.max_events = max_records, max_events
         self._records = {}

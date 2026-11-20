@@ -29,7 +29,7 @@
 
 `client-config.example.json` 是字段说明，不是已经匹配服务端的可用配置；owner 必须形如 `user-7` / `key-9`，不能填裸数字或 API-key 字符串。
 
-真实渠道还需要相匹配的 Bridge 与 Sub2API 实现和配置，不能仅把 ZIP 当作已部署的 404token 服务。当前只提供单可信用户、单槽、单 user 文本、专用路径非流式、标准路径可选实时原生事件SSE、非收费试验，不支持多租户安全隔离，也不保证厂商商业转供许可。需要人工审批的原生工具请求会被拒绝，不自动全权批准。
+真实渠道还需要相匹配的 Bridge 与 Sub2API 实现和配置，不能仅把 ZIP 当作已部署的 404token 服务。当前只提供单可信用户、单槽、单 user 文本、专用路径非流式、标准路径 OpenAI append-only SSE、非收费试验；原生事件增量保存在内部账本，不作为命名事件 SSE 对外提供。不支持多租户安全隔离，也不保证厂商商业转供许可。需要人工审批的原生工具请求会被拒绝，不自动全权批准。
 
 取消、超时、登录不明、进程清理不明或已有未决 journal 时，不要删目录、重建操作或自动重试。保留现场，只恢复同一任务的已有证据。模型用量未知时不伪造 token 数。
 
@@ -39,7 +39,7 @@
 
 完整保留官方 SFE 包的 `assets/sfe/package/LICENSE`（Tencent CodeBuddy MIT）、Node 发行包中的 `LICENSE` 及全部随包文件、Python 的 `runtime/LICENSE.txt`。软件分发许可不等于账号配额可向第三方商业转供；服务条款和账号授权需单独遵守。
 
-标准 `/v1` 接入需服务端显式开启 `standard_api`，每次调用仍需稳定 Idempotency-Key；不是完整通用 provider。`stream:true` 缺省为 `openai-append-v1`，可被普通 OpenAI SDK 消费，只对真实可追加快照输出 choices.delta 后缀。若原生改写/缩短或最终不一致，报 NATIVE_STREAM_REWRITE_REQUIRED 后关闭而不发 [DONE]，须原 Key/正文/幂等键改 stream:false 获取权威答案，不能换键重生；切换 stream:false 时移除显式协议头。普通 SDK 通常不显示状态注释；需要快照更正及审批/unknown 状态请显式发送 `X-Native-Stream-Protocol: native-events-v1`，按 text_snapshot 覆盖全部文本，仅 completion/task_error 表示终态。标准流只支持 Last-Event-ID:0 从头只读恢复；显式原生流可用正游标恢复。idle、EOF、断线均不代表完成。完整双协议、180秒预算和代理禁缓冲规则见 NATIVE_EVENT_STREAM.md 及部署说明。
+标准 `/v1` 接入需服务端显式开启 `standard_api`，每次调用仍需稳定 Idempotency-Key；不是完整通用 provider。`stream:true` 缺省为 `openai-append-v1`，可被普通 OpenAI SDK 消费：内部 v2 追加事件直接映射为 choices.delta，完整快照只在通过已发文本前缀检查后发送新增后缀。若原生改写/缩短或最终不一致，报 NATIVE_STREAM_REWRITE_REQUIRED 后关闭而不发 [DONE]，须原 Key/正文/幂等键改 stream:false 获取权威答案，不能换键重生。Provider 不支持外部 `X-Native-Stream-Protocol` 命名事件流；显式发送该头会返回 `NATIVE_STREAM_PROTOCOL_UNSUPPORTED`。任务状态只以普通 SSE 注释提示，SDK 通常不显示。标准流只支持 Last-Event-ID:0 从头只读恢复；正游标拒绝。idle、EOF、断线均不代表完成。内部事件合同和代理禁缓冲要求见 NATIVE_EVENT_STREAM.md 及部署说明。
 
 
 混合 WorkBuddy/Codex：本包也包含 Codex 适配器轻量工具，但不携带 Codex 官方资产。分别解压两个选择包，从各自入口登录、导出 target，合并到同一 v2 配置，各 target 指向其实际资产目录。只启动一个共享 Node，沿用同一持久数据目录和执行资源身份；不要启动第二个槽位。详见 `MULTI-HARNESS-CONFIG.md`。

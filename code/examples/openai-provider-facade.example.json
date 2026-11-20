@@ -19,5 +19,5 @@
   "facade_token_env": "NATIVE_FACADE_TOKEN",
   "accepting_new": false,
   "port": 8790,
-  "wait_seconds": 180
+  "wait_seconds": 2700
 }

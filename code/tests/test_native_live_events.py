@@ -29,7 +29,8 @@ class LiveEventsTests(unittest.TestCase):
     def test_reject_raw_fields_and_unknown_status(self):
         for event in ({'type':'tool_call','secret':'x'}, {'type':'text_snapshot','text':'x','_meta':{}},
                       {'type':'native_status','state':'done'}, {'type':'native_status','state':'running','stop_reason':'end_turn'},
-                      {'type':'native_status','state':'idle','stop_reason':'other'}, {'type':'text_snapshot','text':'x'*262145}):
+                      {'type':'native_status','state':'idle','stop_reason':'other'}, {'type':'text_snapshot','text':'x'*262145},
+                      {'type':'text_delta','text':''}, {'type':'text_delta','text':'x'*262145}):
             with self.assertRaises(ValueError):checked_event(event)
 
     def test_error_no_retry(self):
@@ -77,6 +78,44 @@ class LiveEventsTests(unittest.TestCase):
             {'type':'native_status','state':'idle','stop_reason':'end_turn'}])
         self.assertEqual([seq for seq,_ in seen],[1,2,3,4,5])
 
+    def test_adjacent_deltas_coalesce_and_status_is_a_barrier(self):
+        seen=[];entered=threading.Event();release=threading.Event()
+        def publish(seq,event):
+            if seq==1:entered.set();release.wait(2)
+            seen.append((seq,event));return True
+        pump=LiveEventPump(publish)
+        pump.enqueue({'type':'native_status','state':'running'});self.assertTrue(entered.wait(1))
+        pump.enqueue({'type':'text_delta','text':'first '})
+        pump.enqueue({'type':'text_delta','text':'feedback'})
+        pump.enqueue({'type':'native_status','state':'requires_action'})
+        pump.enqueue({'type':'text_snapshot','text':'revised'})
+        pump.enqueue({'type':'text_delta','text':' tail'})
+        queued=[item.materialize()[0] for item in pump.queue]
+        self.assertEqual(queued,[
+            {'type':'text_delta','text':'first feedback'},
+            {'type':'native_status','state':'requires_action'},
+            {'type':'text_snapshot','text':'revised tail'}])
+        release.set();self.assertTrue(pump.finish())
+        self.assertEqual([event for _,event in seen],[
+            {'type':'native_status','state':'running'}, {'type':'text_delta','text':'first feedback'},
+            {'type':'native_status','state':'requires_action'}, {'type':'text_snapshot','text':'revised tail'}])
+
+    def test_many_tiny_deltas_are_coalesced_as_parts_without_prefix_copies(self):
+        seen=[];entered=threading.Event();release=threading.Event()
+        def publish(seq,event):
+            if seq==1:
+                entered.set();release.wait(5)
+            seen.append((seq,event));return True
+        pump=LiveEventPump(publish)
+        pump.enqueue({'type':'native_status','state':'running'});self.assertTrue(entered.wait(1))
+        for _ in range(5000):
+            self.assertTrue(pump.enqueue({'type':'text_delta','text':'a'}))
+        self.assertEqual(len(pump.queue),1)
+        self.assertEqual(len(pump.queue[0].parts),5000)
+        self.assertEqual(pump.queue[0].text_bytes,5000)
+        release.set();self.assertTrue(pump.finish())
+        self.assertEqual(seen[-1][1],{'type':'text_delta','text':'a'*5000})
+
     def test_4000_callbacks_with_slow_publisher_keep_full_latest_text(self):
         seen=[];entered=threading.Event();release=threading.Event()
         def publish(seq,event):
@@ -107,7 +146,7 @@ class LiveEventsTests(unittest.TestCase):
         self.assertTrue(pump.finish());self.assertEqual(seen,[{'type':'text_snapshot','text':'99'}])
 
     def test_count_and_bytes_budgets(self):
-        for field,value in (('count',512),('bytes',16*1024*1024)):
+        for field,value in (('count',4096),('bytes',16*1024*1024)):
             pump=LiveEventPump(lambda *args: True);setattr(pump,field,value)
             self.assertFalse(pump.enqueue({'type':'text_snapshot','text':'x'}));self.assertFalse(pump.finish())
 
@@ -195,10 +234,13 @@ class LiveEventsTests(unittest.TestCase):
         finally:
             flushed=pump.finish()
         self.assertTrue(flushed)
-        snapshots=[value for _,value in seen if value['type']=='text_snapshot']
-        self.assertEqual(snapshots[-1]['text'],'x'*128000)
+        streamed=''
+        for _,value in seen:
+            if value['type']=='text_delta':streamed+=value['text']
+            elif value['type']=='text_snapshot':streamed=value['text']
+        self.assertEqual(streamed,'x'*128000)
         self.assertEqual(seen[-1][1],{'type':'native_status','state':'idle','stop_reason':'end_turn'})
-        self.assertLess(pump.count,512);self.assertLess(pump.bytes,16*1024*1024)
+        self.assertLess(pump.count,4096);self.assertLess(pump.bytes,16*1024*1024)
 
     def test_owned_reader_applies_bounded_backpressure_to_valid_burst(self):
         import io
@@ -252,6 +294,9 @@ class LiveEventsTests(unittest.TestCase):
                 flushed=pump.finish()
             self.assertTrue(flushed);self.assertEqual(result['outcome'],'succeeded',result)
             self.assertTrue(result['cleanup_confirmed'])
-            snapshots=[event for _,event in seen if event['type']=='text_snapshot']
-            self.assertEqual(snapshots[-1]['text'],'x'*64000)
+            streamed=''
+            for _,event in seen:
+                if event['type']=='text_delta':streamed+=event['text']
+                elif event['type']=='text_snapshot':streamed=event['text']
+            self.assertEqual(streamed,'x'*64000)
             self.assertIsNone(engine._io_fault)

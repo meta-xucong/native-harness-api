@@ -1,6 +1,7 @@
 # 通用本地 Harness 渠道蓝图 v0.3
 
 > 当前增量：见 [已有官方 CLI 优先接入设计](EXISTING-CLI-ADDENDUM.md)。Codex 默认改为同用户、同 CODEX_HOME 的现有官方 CLI；本文独立 managed profile 仅保留兼容语义。历史基线及测试不追改。
+> 流协议注记：本文“双协议”中把 `native-events-v1` 作为外部 SSE 的描述是历史提案，已由 [Native OpenAI Provider 蓝图](NATIVE-OPENAI-PROVIDER-BLUEPRINT.md)取代。当前普通 Provider 只对外提供 OpenAI append-only SSE；native-events v1/v2 保留为内部持久事件合同。
 
 日期：2026-11-08 UTC。状态：**设计稿；独立审计结论见 [DESIGN-AUDIT-v0.3.md](DESIGN-AUDIT-v0.3.md)；不是新适配器发布或生产许可。**
 

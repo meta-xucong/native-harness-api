@@ -36,7 +36,7 @@ class Beta16EventProjector:
     """
     def __init__(self, *, max_events=512, max_bytes=4 * 1024 * 1024,
                  max_frame_bytes=262144):
-        for value, limit in ((max_events, 4096), (max_bytes, 4 * 1024 * 1024),
+        for value, limit in ((max_events, 65536), (max_bytes, 64 * 1024 * 1024),
                              (max_frame_bytes, 262144)):
             if type(value) is not int or not 0 < value <= limit:
                 raise ValueError('BETA16_EVENT_BUDGET_INVALID')

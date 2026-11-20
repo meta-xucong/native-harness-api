@@ -93,7 +93,7 @@ Client.cmd preflight --config C:\path\windows-node.json
 
 Facade 的有限等待可能先返回 504。此时不能生成新 key、换模型或换 body；稍后仅重发**同 key、同 body**获取相同操作的状态/结果。相同请求不会换路由重跑。未知进程或 cleanup 情况需要保留 owner 进程与全部账本，不能删除 profile、清库或新建任务伪装重试。
 
-当前是单 owner、单槽、非收费、单 user 文本模式；专用路径仍非流式，标准路径可选下述实时原生事件SSE；下游工具 schema、tool-role 和需要原生交互审批的请求不支持。目录/账号隔离不是多租户安全沙箱，官方程序可能运行不需要额外审批的原生工具。完成这些软件配置不证明商业转供许可或生产服务已验收。
+当前是单 owner、单槽、非收费、单 user 文本模式；专用路径仍非流式，标准路径使用下述 OpenAI append-only SSE；原生事件增量仅保存在内部账本，不作为命名事件 SSE 对外提供。下游工具 schema、tool-role 和需要原生交互审批的请求不支持。目录/账号隔离不是多租户安全沙箱，官方程序可能运行不需要额外审批的原生工具。完成这些软件配置不证明商业转供许可或生产服务已验收。
 
 ## 多模型共用一台电脑和一个账号
 
@@ -109,12 +109,12 @@ Facade 的有限等待可能先返回 504。此时不能生成新 key、换模�
 
 `standard_wait_seconds` 默认为180秒，允许0–300；0表示不追加观察。仅明确504 `TASK_WAIT_TIMEOUT` 后，在同一请求预算内以只读方式观察同一冻结任务，不创建新任务或跨provider重试。客户端断连只停止观察，不代表原生任务取消。客户端及Sub2API前置反代超时必须覆盖配置等待预算与网络余量（180秒配置建议至少240秒），应由部署管理员验证实际每一跳。
 
-标准路径 `stream:true` 缺省为 **openai-append-v1** 普通 data SSE / choices.delta，响应 X-Native-Stream-Mode 标识模式。只将可追加原生快照的真实新增后缀发送给 SDK；已发文本在最终核验前均为临时内容。原生缩短/改写或最终不一致时发 NATIVE_STREAM_REWRITE_REQUIRED 标准 error 并关闭，无成功结束帧或 [DONE]；原 Key/正文/Idempotency-Key 改 stream:false 恢复权威结果，不重新执行；切换 stream:false 时须移除显式协议头，否则返回 STREAM_PROTOCOL_REQUIRES_STREAM。普通 SDK 必须显式配置稳定幂等头，建议 max_retries=0；不是任意客户端零配置兼容。任务状态在标准流中仅为注释，SDK通常忽略，不保证显示审批/unknown。未知usage不伪造。
+标准路径 `stream:true` 缺省为 **openai-append-v1** 普通 data SSE / choices.delta。原生 v2 追加事件直接输出为 delta；完整快照通过已发文本前缀检查后仅输出新增后缀。已发文本在最终核验前均为临时内容。原生缩短/改写或最终不一致时发 NATIVE_STREAM_REWRITE_REQUIRED 标准 error 并关闭，无成功结束帧或 [DONE]；原 Key/正文/Idempotency-Key 改 stream:false 恢复权威结果，不重新执行。若请求携带 `X-Native-Stream-Protocol`，Provider 会明确返回 `NATIVE_STREAM_PROTOCOL_UNSUPPORTED`。普通 SDK 必须显式配置稳定幂等头，建议 max_retries=0；不是任意客户端零配置兼容。任务状态在标准流中仅为注释，SDK通常忽略，不保证显示审批/unknown。未知usage不伪造。
 
-要显示完整快照更正和任务状态，请显式请求 `X-Native-Stream-Protocol: native-events-v1`。此模式每条命名持久事件使用Bridge seq作为id；text_snapshot覆盖全部文本（可缩短/更正/清空），native_status/task_status反映观察事实，idle/end_turn不证明完成。只有验证后的completion或task_error是结果终态。该显式模式不能交给仅识别 choices.delta 的 SDK。
+新普通 OpenAI Provider 不支持外部命名原生事件 SSE；`native-events-v1/v2` 是 Bridge/Native Ledger 内部持久事件合同。若向 Provider 发送 `X-Native-Stream-Protocol`，请求会以 `NATIVE_STREAM_PROTOCOL_UNSUPPORTED` 拒绝。审批状态和快照更正不通过标准 `choices.delta` 流暴露。
 
-断线保持同Key/正文/Idempotency-Key并携带 Last-Event-ID 只读恢复。标准流仅允许0从头重放，正游标在准入前拒绝；显式原生流支持正游标并按id去重。没有该头的请求仍去重但会重新检查准入，不称只读恢复。两模式共用规范操作摘要，切换stream或协议不新生任务。原生模式无id的observation_error仅表示观察中断，observation_end表示终态游标到达；标准模式error后关闭无成功终止帧。EOF从不等于成功。原生日志不是全部原样公开，模型正文不保证自动脱敏。完整合同见 NATIVE_EVENT_STREAM.md；SDK示例见配套Sub2API源码 docs/native-harness/STANDARD_API_OPT_IN.md。
+断线保持同Key/正文/Idempotency-Key并携带 `Last-Event-ID:0`，只读从头观察既有任务；正游标拒绝。没有该头的请求仍按 Idempotency-Key 查重；已存在任务继续回放，只有查不到任务并准备新建时才重新检查准入。EOF从不等于成功。内部事件日志不原样公开，模型正文不保证自动脱敏。新普通 OpenAI Provider 的 `wait_seconds` 默认2700秒、最多7200秒；WorkBuddy target 执行预算默认2400秒、最多3600秒。旧专用标准路径的 `standard_wait_seconds` 是独立配置。完整合同见 NATIVE_EVENT_STREAM.md；SDK示例见配套Sub2API源码 docs/native-harness/STANDARD_API_OPT_IN.md。
 
-流模式 `standard_wait_seconds` 须1–300，默认180；预算或单次写入超时只中断观察，不取消/重派原生工作。前置代理必须禁用响应缓冲/缓存/上游重试，允许SSE并合理配置read timeout；`: observing`仅为连接保活注释，不证明WorkBuddy仍在生成。专用native-harness非流式接口仍不接受stream:true，stream_options尚不支持。
+旧专用标准路径的流模式 `standard_wait_seconds` 须1–300，默认180；此字段不配置新普通 OpenAI Provider。等待或单次写入超时只中断观察，不取消/重派原生工作。前置代理必须禁用响应缓冲/缓存/上游重试，允许SSE并将 read timeout 配置到超过对应链路等待预算；`: observing`仅为连接保活注释，不证明WorkBuddy仍在生成。普通 OpenAI Provider 支持标准 `stream:true` 和仅含 `include_usage` 布尔值的 `stream_options`；未知 usage 不会被伪造。
 
 排空必须设置 `accepting_new:false`，同时保留 `standard_api:true` 和原专用Key/owner，直到已受理和unknown任务恢复结束。不能通过关闭standard_api或更换allowlisted Key来排空，否则会撤销标准路径保留、使旧请求进入普通路由；确需撤销先禁用该Key，禁止将它重用于普通provider。两种路径共用操作身份，恢复始终使用同Key/同正文/同Idempotency-Key。完整合同见配套Sub2API源码 `docs/native-harness/STANDARD_API_OPT_IN.md`。

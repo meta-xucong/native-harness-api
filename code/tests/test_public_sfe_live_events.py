@@ -34,7 +34,7 @@ class LiveEventTests(unittest.TestCase):
         self.assertEqual(events, [])
         ack(r)
         self.assertEqual(events, [{'type': 'native_status', 'state': 'running'},
-            {'type': 'text_snapshot', 'text': 'a'}, {'type': 'text_snapshot', 'text': 'ab'},
+            {'type': 'text_delta', 'text': 'a'}, {'type': 'text_delta', 'text': 'b'},
             {'type': 'text_snapshot', 'text': 'replacement'}])
         self.assertEqual(r.outcome, 'pending')
         r.update(update('state_update', state='idle', stopReason='end_turn'))
@@ -54,7 +54,8 @@ class LiveEventTests(unittest.TestCase):
         events = []; r = self.reducer(events.append); ack(r)
         r.update(update(text='x', mid='one')); r.update(update(text='y', mid='two'))
         r.update(update('agent_message', messageId='one', content=[]))
-        self.assertEqual([e['text'] for e in events], ['x', 'xy', 'y'])
+        self.assertEqual(events, [{'type':'text_delta','text':'x'}, {'type':'text_delta','text':'y'},
+                                 {'type':'text_snapshot','text':'y'}])
 
     def test_no_callback_preserves_old_evidence(self):
         r = self.reducer(); ack(r); r.update(update(text='text'))
@@ -90,18 +91,70 @@ class LiveEventTests(unittest.TestCase):
         r.update(update()); r.update(update())
         self.assertEqual(len(events), 1); self.assertEqual(r.fault, 'OVERFLOW')
 
-    def test_replaceable_snapshots_are_not_charged_as_actual_wire(self):
-        observed_bytes = [0]; latest = {}
+    def test_append_callbacks_emit_linear_delta_wire(self):
+        observed_bytes = [0]; observed = []
         def sink(value):
             observed_bytes[0] += len(json.dumps(value, separators=(',', ':')).encode())
-            latest.clear(); latest.update(value)
+            observed.append(dict(value))
         r = self.reducer(sink); ack(r)
         r.update(update(text='x' * 100000))
         for _ in range(180): r.update(update(text='a'))
         self.assertIsNone(r.fault)
-        self.assertGreater(observed_bytes[0], 16*1024*1024)
-        self.assertEqual(latest['text'], 'x'*100000+'a'*180)
-        # The caller's bounded coalescing pump owns actual transmitted-wire quota.
+        self.assertLess(observed_bytes[0], 200000)
+        streamed = ''.join(value['text'] for value in observed if value['type'] == 'text_delta')
+        self.assertEqual(streamed, 'x'*100000+'a'*180)
+
+    def test_non_tail_chunks_coalesce_snapshot_rebuilds_until_barrier(self):
+        now=[0.0];events=[]
+        r=SessionReducer('root',deadline=100,max_events=4096,max_bytes=64*1024*1024,clock=lambda:now[0],on_event=events.append);ack(r)
+        r.update(update(text='x'*1000,mid='earlier'))
+        r.update(update(text='y',mid='later'))
+        calls=[0];combined=r._combined_text
+        def counted():
+            calls[0]+=1
+            return combined()
+        r._combined_text=counted
+        for _ in range(2000):r.update(update(text='a',mid='earlier'))
+        self.assertIsNone(r.fault)
+        self.assertEqual(calls[0],1)
+        self.assertTrue(r._snapshot_pending)
+        r.update(update('state_update',state='idle',stopReason='end_turn'))
+        self.assertEqual(calls[0],3)  # terminal flush plus one authoritative outcome read
+        self.assertEqual(events[-2],{'type':'text_snapshot','text':'x'*1000+'a'*2000+'y'})
+        self.assertEqual(events[-1],{'type':'native_status','state':'idle','stop_reason':'end_turn'})
+
+    def test_non_streaming_reducer_does_not_build_discarded_snapshots(self):
+        r=SessionReducer('root',deadline=100,max_events=4096,clock=lambda:0);ack(r)
+        calls=[0];combined=r._combined_text
+        def counted():
+            calls[0]+=1
+            return combined()
+        r._combined_text=counted
+        r.update(update(text='x',mid='earlier'))
+        r.update(update(text='y',mid='later'))
+        for _ in range(1000):r.update(update(text='a',mid='earlier'))
+        self.assertEqual(calls[0],0)
+        self.assertEqual(r.evidence()['text'],'x'+'a'*1000+'y')
+        self.assertEqual(calls[0],1)
+
+    def test_interleaved_message_ids_do_not_force_quadratic_snapshots(self):
+        events=[];r=SessionReducer('root',deadline=100,max_events=4096,max_bytes=64*1024*1024,clock=lambda:0,on_event=events.append);ack(r)
+        r.update(update(text='x'*200000,mid='earlier'))
+        r.update(update(text='y',mid='later'))
+        calls=[0];combined=r._combined_text
+        def counted():
+            calls[0]+=1
+            return combined()
+        r._combined_text=counted
+        for _ in range(1000):
+            r.update(update(text='a',mid='earlier'))
+            r.update(update(text='b',mid='later'))
+        self.assertIsNone(r.fault)
+        self.assertEqual(calls[0],1)
+        r.update(update('state_update',state='idle',stopReason='end_turn'))
+        self.assertEqual(calls[0],3)  # terminal flush plus one authoritative outcome read
+        self.assertEqual(events[-2],{'type':'text_snapshot','text':'x'*200000+'a'*1000+'y'+'b'*1000})
+        self.assertEqual(events[-1],{'type':'native_status','state':'idle','stop_reason':'end_turn'})
 
     def test_invalid_or_conflicting_terminal_is_not_published(self):
         events = []; r = self.reducer(events.append); ack(r); r.update(update())
@@ -120,7 +173,7 @@ class LiveEventTests(unittest.TestCase):
         events = []; p = self.selected(events.append); req = unpack(p.prompt('synthetic'))[0]
         event(p, update(text='early')['update']); self.assertEqual(events, [])
         response(p, req, {'messageId': 'input', '_meta': {REQUEST_ID: 'run'}})
-        self.assertEqual(events, [{'type': 'text_snapshot', 'text': 'early'}])
+        self.assertEqual(events, [{'type': 'text_delta', 'text': 'early'}])
         self.assertEqual(p.evidence()['outcome'], 'pending')
         event(p, update('state_update', state='idle', stopReason='end_turn')['update'])
         self.assertEqual(events[-1]['state'], 'idle'); self.assertFalse(p.evidence()['owned_cleanup_confirmed'])

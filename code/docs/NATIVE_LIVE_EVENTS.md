@@ -24,7 +24,7 @@ terminal and whole-owned-process cleanup evidence and result submission.
 
 ## Long replies and slow observers
 
-Public SFE has separate budgets: at most 4096 complete input frames and 4 MiB
+Public SFE has separate budgets: at most 65,536 complete input frames and 64 MiB
 cumulative native input, with a 256 KiB frame cap. The root text, aggregated
 across messages, separately remains limited to 256 KiB UTF-8. Enlarging the
 input budget does not enlarge the output or prompt limit. The 512-position
@@ -40,8 +40,10 @@ versions, not text content: a shortened or cleared latest snapshot must still
 arrive faithfully. It is not an append-token transcript.
 
 Only actual publication receives an event sequence and consumes the Bridge's
-512-event / 16 MiB escaped-JSON quota. Up to 4096 bounded source observations may
-be coalesced. The publication worker paces snapshots using the configured native
+4096-event / 16 MiB escaped-JSON quota. Up to 65,536 bounded source observations may
+be coalesced. Adjacent text chunks are retained as parts and joined once when sent;
+non-tail message edits are rebased at most twice per second and are flushed before
+terminal status. The publication worker paces snapshots using the configured native
 execution timeout, available byte/event budget and snapshot size, with an initial
 100 ms collection window. It reserves pacing capacity for boundary/final events;
 status boundaries and final shutdown flush immediately in FIFO order. The

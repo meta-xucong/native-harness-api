@@ -15,7 +15,7 @@ from .public_sfe_session import PublicSfeSession
 
 class PublicSfeOwnedSession:
     MAX_FRAME = 262144
-    MAX_OUTPUT = 4 * 1024 * 1024
+    MAX_OUTPUT = 64 * 1024 * 1024
     MAX_STDERR = 65536
     REPORT_INTERRUPTION = False
 

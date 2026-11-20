@@ -11,7 +11,8 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from native_harness_api.contracts import Binding, identifier, digest
 from native_harness_api.native_bindings import validate_bindings
-from native_harness_api.harness_registry import parse_targets, profile_path
+from native_harness_api.harness_registry import parse_targets, profile_path, WORKBUDDY_SFE
+from native_harness_api.workbuddy_node_assets import NODE_RELEASES
 from native_harness_api.bridge_client import origin
 from native_harness_api.native_facade_runtime import NativeFacadeConfig
 
@@ -87,12 +88,18 @@ def build_plan(spec, identities=None):
         common['schema_version'] = 2
     facade = dict(common, adapter='facade_only', port=8790)
     if provider:
-        facade.update(ingress='openai', wait_seconds=180)
+        facade.update(ingress='openai', wait_seconds=2700)
     NativeFacadeConfig.from_value(facade)
     if v2:
         node = {k:v for k,v in common.items() if k != 'bindings'}
         node.update(data_dir=node_data, targets=[dict(recipe=dict(t.recipe), binding=t.binding.wire(),
-                    assets_root=t.assets_root) for t in targets], execution_timeout=120, cleanup_timeout=10)
+                    assets_root=t.assets_root) for t in targets],
+                    execution_timeout=120, cleanup_timeout=10)
+        if provider:
+            workbuddy_timeouts = {t.binding.model_alias:2400 for t in targets
+                                  if t.recipe['adapter_id'] == WORKBUDDY_SFE or t.recipe['adapter_id'] in NODE_RELEASES}
+            if workbuddy_timeouts:
+                node['target_execution_timeouts'] = workbuddy_timeouts
     else:
         node = dict(common, adapter='public_sfe', assets_root=str(PureWindowsPath(spec['windows_bundle_root'])/'assets'),
                     profile_root=spec['windows_profile_root'], execution_timeout=120, cleanup_timeout=10)
@@ -118,6 +125,9 @@ def build_plan(spec, identities=None):
                 'Set the provider account API key to the existing Facade token; no credential was generated or stored.',
                 'One trusted resource domain, non-billing trial only. Missing usage is unknown, not zero consumption.',
                 'Sub2API does not forward Idempotency-Key. Disable SDK automatic retries; gateway retries can still execute again.',
+                'For streaming, callers must set stream=true; heartbeats are sent every 15 seconds when no text changes. Keep the caller and intermediary connected longer than the 2700-second Facade wait.',
+                'A wait timeout does not cancel the accepted task. WorkBuddy target execution defaults to 2400 seconds and is capped at 3600 seconds; Codex keeps the global 120-second default.',
+                'WorkBuddy text streaming is bounded by 65536 ACP frames/64 MiB and 4096 Bridge events/16 MiB per task; output text remains capped at 262144 UTF-8 bytes and adjacent deltas are coalesced. These finite budgets do not guarantee arbitrary event rates for 30 minutes.',
                 'Admission remains disabled. Follow OPENAI_PROVIDER.md; do not migrate or reset existing task state.'
             ]}
     else:

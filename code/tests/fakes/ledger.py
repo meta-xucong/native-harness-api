@@ -74,7 +74,9 @@ class FakeLedger:
 
     def source_api(self, method, path, payload):
         if path == "/bridge/v1/capabilities" and method == "GET":
-            return {"harness_contract": CONTRACT, "ledger_instance": self.instance, "test_fixture": True}
+            return {"harness_contract": CONTRACT, "ledger_instance": self.instance,
+                    "native_event_upload_versions": [1, 2], "native_event_read_formats": ["v1", "v2"],
+                    "test_fixture": True}
         if method == "GET" and path.startswith("/bridge/v1/tasks/by-origin/"):
             key = path.rsplit("/", 1)[1]
             with self.connection() as con:

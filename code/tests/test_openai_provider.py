@@ -8,7 +8,7 @@ import unittest
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
-from native_harness_api.contracts import Binding
+from native_harness_api.contracts import MAX_RESULT_BYTES, Binding
 from native_harness_api.errors import ChannelError
 from native_harness_api.facade import Service
 from native_harness_api.openai_provider import OpenAIProvider
@@ -21,7 +21,7 @@ class Bridge:
     ledger_instance = "ledger"
     def __init__(self):
         self.records = {}; self.submissions = self.lookups = 0
-        self.ready = True; self.pages = []; self.lost_submit = False
+        self.ready = True; self.pages = []; self.lost_submit = False; self.terminal_result = None
     def lookup(self, origin):
         self.lookups += 1
         return copy.deepcopy(self.records.get(origin))
@@ -35,13 +35,14 @@ class Bridge:
         return task
     def task(self, task_id):
         return copy.deepcopy(next(v for v in self.records.values() if v["remote_task_id"] == task_id))
-    def events(self, task_id, cursor):
+    def events(self, task_id, cursor, *, format="v1"):
         if self.pages:
             page = self.pages.pop(0)
             if any(e["type"] == "task_terminal" for e in page["events"]):
-                for task in self.records.values(): task["result"] = task_result()["result"]
-            return dict(page, remote_task_id=task_id, schema_version="native-events-v1")
-        return {"schema_version":"native-events-v1", "remote_task_id":task_id, "events":[],
+                result = self.terminal_result if self.terminal_result is not None else task_result()["result"]
+                for task in self.records.values(): task["result"] = copy.deepcopy(result)
+            return dict(page, remote_task_id=task_id, schema_version=f"native-events-{format}")
+        return {"schema_version":f"native-events-{format}", "remote_task_id":task_id, "events":[],
                 "next_cursor":cursor, "has_more":False, "terminal_seq":None}
 
 def page(*events, start=1, terminal=None, more=False):
@@ -136,6 +137,18 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(value["data"][0],{"id":"synthetic-model","object":"model","created":0,"owned_by":"native-harness"})
         self.assertEqual(self.call(key=None)[1]["choices"][0]["message"]["content"],"real synthetic output")
         self.assertNotIn("usage",self.call(key=None)[1])
+
+    def test_long_observation_window_is_bounded_at_two_hours(self):
+        provider=OpenAIProvider({TOKEN:self.service},mode="p1b_integration",wait_seconds=7200)
+        self.assertEqual(provider.wait_seconds,7200)
+        with self.assertRaises(ValueError):
+            OpenAIProvider({TOKEN:self.service},mode="p1b_integration",wait_seconds=7201)
+
+    def test_native_stream_protocol_header_is_not_silently_ignored(self):
+        for stream in (False, True):
+            headers=self.headers(**{'X-Native-Stream-Protocol':'native-events-v1'})
+            self.error('NATIVE_STREAM_PROTOCOL_UNSUPPORTED',lambda:self.call(dict(request(),stream=stream),headers=headers))
+        self.assertEqual((self.bridge.lookups,self.bridge.submissions),(0,0))
     def test_key_required_before_bridge_io(self):
         self.error("UNAUTHORIZED",lambda:self.call(headers=Message()))
         bad=self.headers();bad.replace_header("Authorization","Bearer wrong")
@@ -149,7 +162,6 @@ class ProviderTests(unittest.TestCase):
         for patch in ({"tools":[]},{"temperature":1},{"stream":1},{"n":True},
                       {"stream":True,"stream_options":{"include_usage":1}},
                       {"stream":True,"stream_options":{"unknown":True}},
-                      {"stream_options":{"include_usage":True}},
                       {"messages":[{"role":"system","content":"hello"}]},
                       {"messages":[{"role":"user","content":"a"},{"role":"user","content":"b"}]}):
             with self.subTest(patch=patch),self.assertRaises(ChannelError): self.call(dict(request(),**patch))
@@ -198,6 +210,62 @@ class ProviderTests(unittest.TestCase):
         wire=self.stream();self.assertIn('"content":"real "',wire);self.assertIn('"content":"synthetic output"',wire)
         self.assertEqual(wire.count('"finish_reason":"stop"'),1);self.assertEqual(wire.count("data: [DONE]"),1)
         self.assertNotIn('"usage"',wire)
+
+    def test_stream_yields_text_before_terminal_event(self):
+        self.bridge.ready=False
+        self.bridge.pages=[page(("text_snapshot",{"text":"partial WorkBuddy feedback"}),more=True),
+                           page(("task_terminal",{"outcome":"succeeded","liveness":"stopped_confirmed"}),start=2,terminal=2)]
+        status,body,_=self.call(dict(request(),stream=True))
+        self.assertEqual(status,200)
+        frames=iter(body.frames)
+        self.assertIn('"role":"assistant"',next(frames).decode())
+        text_frame=next(frames).decode()
+        self.assertIn('"content":"partial WorkBuddy feedback"',text_frame)
+        self.assertNotIn('[DONE]',text_frame)
+        self.assertEqual(len(self.bridge.pages),1)
+        frames.close()
+
+    def test_v2_delta_events_reach_sse_without_waiting_for_terminal(self):
+        self.bridge.ready=False
+        self.bridge.pages=[page(("text_delta",{"text":"first "}), ("text_delta",{"text":"feedback"}), more=True),
+                           page(("task_terminal",{"outcome":"succeeded","liveness":"stopped_confirmed"}),start=3,terminal=3)]
+        status,body,_=self.call(dict(request(),stream=True))
+        self.assertEqual(status,200)
+        frames=iter(body.frames)
+        self.assertIn('"role":"assistant"',next(frames).decode())
+        first=next(frames).decode();second=next(frames).decode()
+        self.assertIn('"content":"first "',first)
+        self.assertIn('"content":"feedback"',second)
+        self.assertNotIn('[DONE]',first);self.assertNotIn('[DONE]',second)
+        frames.close()
+    def test_v2_delta_total_text_limit_fails_without_done(self):
+        self.bridge.ready=False
+        self.bridge.pages=[page(("text_delta",{"text":"x"*MAX_RESULT_BYTES}),
+                                ("text_delta",{"text":"y"}),more=True)]
+        status,body,_=self.call(dict(request(),stream=True))
+        self.assertEqual(status,200)
+        frames=list(body.frames)
+        self.assertIn('"content":"'+'x'*MAX_RESULT_BYTES+'"',frames[1].decode())
+        self.assertIn('RESULT_TOO_LARGE',b''.join(frames).decode())
+        self.assertNotIn('"content":"y"',b''.join(frames).decode())
+        self.assertNotIn(b'[DONE]',b''.join(frames))
+    def test_many_v2_deltas_preserve_stream_without_prefix_rebuilds(self):
+        self.provider.wait_seconds=10
+        self.bridge.ready=False
+        pages=[]
+        delta=("text_delta",{"text":"a"})
+        for batch in range(511):
+            pages.append(page(*([delta]*8),start=batch*8+1,more=True))
+        pages.append(page(*([delta]*7),("task_terminal",{"outcome":"succeeded","liveness":"stopped_confirmed"}),
+                           start=4089,terminal=4096))
+        self.bridge.pages=pages
+        status,body,_=self.call(dict(request(),stream=True))
+        self.assertEqual(status,200)
+        frames=list(body.frames)
+        self.assertEqual(sum(b'"content":"a"' in frame for frame in frames),4095)
+        self.assertIn(b'NATIVE_STREAM_REWRITE_REQUIRED',frames[-1])
+        self.assertNotIn(b'[DONE]',frames[-1])
+        self.assertEqual(self.bridge.submissions,1)
     def test_rewrite_errors_without_success(self):
         self.bridge.ready=False
         self.bridge.pages=[page(("text_snapshot",{"text":"original"}),("text_snapshot",{"text":"revision"}))]
@@ -213,6 +281,31 @@ class ProviderTests(unittest.TestCase):
         self.call();next(iter(self.bridge.records.values()))["result"]["output_blocks"]=[{"type":"refusal","text":"Cannot do that."}]
         wire=self.stream();self.assertIn('"refusal":"Cannot do that."',wire);self.assertNotIn('"content"',wire)
         self.assertNotIn("tool_calls",wire);self.assertIn("[DONE]",wire)
+    def test_refusal_after_streamed_text_fails_closed_without_done(self):
+        self.bridge.ready=False
+        refusal=copy.deepcopy(task_result()["result"])
+        refusal["output_blocks"]=[{"type":"refusal","text":"Cannot do that."}]
+        self.bridge.terminal_result=refusal
+        self.bridge.pages=[page(("text_delta",{"text":"Cannot do that."}),more=True),
+                           page(("task_terminal",{"outcome":"succeeded","liveness":"stopped_confirmed"}),start=2,terminal=2)]
+        wire=self.stream()
+        self.assertIn("NATIVE_STREAM_REWRITE_REQUIRED",wire)
+        self.assertNotIn("[DONE]",wire)
+    def test_stream_options_survive_same_key_nonstream_recovery(self):
+        self.bridge.ready=False
+        refusal=copy.deepcopy(task_result()["result"])
+        refusal["output_blocks"]=[{"type":"refusal","text":"Cannot do that."}]
+        self.bridge.terminal_result=refusal
+        self.bridge.pages=[page(("text_delta",{"text":"Cannot do that."}),more=True),
+                           page(("task_terminal",{"outcome":"succeeded","liveness":"stopped_confirmed"}),start=2,terminal=2)]
+        body=dict(request(),stream=True,stream_options={"include_usage":True})
+        stream=self.call(body)
+        self.assertIn(b"NATIVE_STREAM_REWRITE_REQUIRED",b"".join(stream[1].frames))
+        body["stream"]=False
+        status,completion,_=self.call(body)
+        self.assertEqual(status,200)
+        self.assertEqual(completion["choices"][0]["message"]["refusal"],"Cannot do that.")
+        self.assertEqual(self.bridge.submissions,1)
     def test_invalid_terminal_or_usage_never_success(self):
         for change in ({"output_blocks":[]},{"native_completion":{"confirmed":False}},{"usage":{"state":"measured","total_tokens":0}}):
             with self.subTest(change=change):

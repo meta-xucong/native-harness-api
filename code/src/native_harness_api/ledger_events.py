@@ -4,11 +4,13 @@ import json
 from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError, model_validator
 
-SCHEMA = 'native-events-v1'
+SCHEMA_V1 = 'native-events-v1'
+SCHEMA_V2 = 'native-events-v2'
+SCHEMA = SCHEMA_V1
 MAX_TEXT_BYTES = 262144
 MAX_EVENT_WIRE_BYTES = 6 * MAX_TEXT_BYTES + 4096
 MAX_PAGE_BYTES = MAX_EVENT_WIRE_BYTES
-MAX_NATIVE_EVENTS = 512
+MAX_NATIVE_EVENTS = 4096
 MAX_TASK_EVENT_BYTES = 16 * 1024 * 1024
 MAX_EVENT_STORAGE_BYTES = 64 * 1024 * 1024
 MAX_SYSTEM_EVENTS = 64
@@ -26,19 +28,36 @@ class TextSnapshot(Strict):
             raise ValueError('Snapshot text limit')
         return self
 
+class TextDelta(Strict):
+    type: Literal['text_delta']
+    text: StrictStr
+    @model_validator(mode='after')
+    def bounded(self):
+        if not self.text or len(self.text.encode('utf-8')) > MAX_TEXT_BYTES:
+            raise ValueError('Delta text limit')
+        return self
+
 class NativeStatus(Strict):
     type: Literal['native_status']
     state: Literal['running','requires_action','idle','unknown']
     stop_reason: Literal['end_turn','refusal','cancelled','_codebuddy.ai/error'] | None = None
+    @model_validator(mode='after')
+    def terminal_reason_requires_idle(self):
+        if self.stop_reason is not None and self.state != 'idle':
+            raise ValueError('Stop reason requires idle state')
+        return self
 
 class EventSubmission(Strict):
     claim_id: ID
     start_grant_id: ID
     event_seq: Annotated[StrictInt, Field(ge=1, le=MAX_NATIVE_EVENTS)]
-    event: Annotated[TextSnapshot | NativeStatus, Field(discriminator='type')]
+    event_schema_version: Literal[1, 2] = 1
+    event: Annotated[TextSnapshot | TextDelta | NativeStatus, Field(discriminator='type')]
     @model_validator(mode='after')
     def bounded(self):
         from .ledger_contract import canonical
+        if isinstance(self.event, TextDelta) and self.event_schema_version != 2:
+            raise ValueError('Delta requires event schema v2')
         if len(canonical(self.model_dump(exclude_none=True)).encode('utf-8')) > MAX_EVENT_WIRE_BYTES:
             raise ValueError('Event wire limit')
         return self
@@ -47,7 +66,7 @@ DDL = '''
 CREATE TABLE IF NOT EXISTS harness_event_state (
  task_id TEXT PRIMARY KEY REFERENCES tasks(id), next_seq INTEGER NOT NULL DEFAULT 1,
  next_node_seq INTEGER NOT NULL DEFAULT 1, native_count INTEGER NOT NULL DEFAULT 0,
- native_bytes INTEGER NOT NULL DEFAULT 0, system_count INTEGER NOT NULL DEFAULT 0,
+ native_bytes INTEGER NOT NULL DEFAULT 0, text_bytes INTEGER, system_count INTEGER NOT NULL DEFAULT 0,
  last_status_digest TEXT, terminal_seq INTEGER, expired INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS harness_events (
  task_id TEXT NOT NULL REFERENCES tasks(id), seq INTEGER NOT NULL, type TEXT NOT NULL,
@@ -56,6 +75,23 @@ CREATE TABLE IF NOT EXISTS harness_events (
 '''
 
 class HarnessEventsMixin:
+    @staticmethod
+    def _current_native_text_bytes(con, task_id):
+        from .ledger_contract import _fail
+        current = 0
+        rows = con.execute('SELECT type,data FROM harness_events WHERE task_id=? ORDER BY seq',(task_id,))
+        for row in rows:
+            if row['type'] not in ('text_snapshot','text_delta'):
+                continue
+            text = json.loads(row['data']).get('text')
+            if type(text) is not str:
+                _fail('event_history_invalid',409)
+            size = len(text.encode('utf-8'))
+            current = size if row['type']=='text_snapshot' else current+size
+            if current > MAX_TEXT_BYTES:
+                _fail('harness_text_limit',413)
+        return current
+
     def _init_harness_events(self, con, task_id):
         con.execute('INSERT INTO harness_event_state(task_id) VALUES(?)', (task_id,))
         self._append_harness_status(con, task_id)
@@ -109,6 +145,14 @@ class HarnessEventsMixin:
             else:
                 if state['terminal_seq'] is not None:_fail('harness_terminal_conflict',409)
                 if value.event_seq!=state['next_node_seq']:_fail('harness_event_sequence_gap',409)
+                text_bytes=state['text_bytes']
+                if event['type']=='text_snapshot':
+                    text_bytes=len(event['text'].encode('utf-8'))
+                elif event['type']=='text_delta':
+                    if text_bytes is None:text_bytes=self._current_native_text_bytes(con,task_id)
+                    text_bytes+=len(event['text'].encode('utf-8'))
+                if text_bytes is not None and text_bytes>MAX_TEXT_BYTES:
+                    _fail('harness_text_limit',413)
                 size=len(encoded.encode('utf-8'))
                 used=con.execute('SELECT COALESCE(SUM(native_bytes),0) FROM harness_event_state').fetchone()[0]
                 if (state['native_count']>=MAX_NATIVE_EVENTS or state['native_bytes']+size>MAX_TASK_EVENT_BYTES
@@ -116,14 +160,15 @@ class HarnessEventsMixin:
                 data={key:item for key,item in event.items() if key!='type'}
                 con.execute('INSERT INTO harness_events VALUES(?,?,?,?,?,?)',
                             (task_id,state['next_seq'],event['type'],canonical(data),value.event_seq,event_hash))
-                con.execute('UPDATE harness_event_state SET next_seq=next_seq+1,next_node_seq=next_node_seq+1,native_count=native_count+1,native_bytes=native_bytes+? WHERE task_id=?',(size,task_id))
+                con.execute('UPDATE harness_event_state SET next_seq=next_seq+1,next_node_seq=next_node_seq+1,native_count=native_count+1,native_bytes=native_bytes+?,text_bytes=? WHERE task_id=?',(size,text_bytes,task_id))
             return {'remote_task_id':task_id,'claim_id':value.claim_id,'start_grant_id':value.start_grant_id,
                     'event_seq':value.event_seq,'accepted':True}
 
-    def harness_events(self, scope, task_id, *, after=0, limit=8):
+    def harness_events(self, scope, task_id, *, after=0, limit=8, format='v1'):
         from .ledger_contract import canonical, is_harness
         from .ledger_contract import _fail
-        if type(after) is not int or not 0<=after<=2**63-1 or type(limit) is not int or not 1<=limit<=8:
+        if (type(after) is not int or not 0<=after<=2**63-1 or type(limit) is not int or not 1<=limit<=8
+                or format not in ('v1','v2')):
             _fail('invalid_event_cursor',422)
         # Observing lease/deadline expiry checkpoints facts, never grants work.
         with self._transaction() as con:
@@ -134,6 +179,9 @@ class HarnessEventsMixin:
             state=con.execute('SELECT * FROM harness_event_state WHERE task_id=?',(task_id,)).fetchone()
             if state is None:_fail('event_history_unavailable',409)
             if state['expired']:_fail('event_history_expired',410)
+            if format == 'v1' and con.execute(
+                    "SELECT 1 FROM harness_events WHERE task_id=? AND type='text_delta' LIMIT 1",(task_id,)).fetchone():
+                _fail('event_schema_upgrade_required',409)
             self._expire_harness_before_start(con,scope,task)
             meta=con.execute('SELECT outcome,liveness FROM harness_tasks WHERE task_id=?',(task_id,)).fetchone()
             attempt=con.execute('SELECT start_grant_id FROM attempts WHERE task_id=?',(task_id,)).fetchone()
@@ -146,7 +194,8 @@ class HarnessEventsMixin:
             state=con.execute('SELECT * FROM harness_event_state WHERE task_id=?',(task_id,)).fetchone()
             latest=state['next_seq']-1
             if after>latest:_fail('event_cursor_ahead',409)
-            page={'schema_version':SCHEMA,'remote_task_id':task_id,'events':[],'next_cursor':after,
+            page={'schema_version':SCHEMA_V2 if format == 'v2' else SCHEMA_V1,
+                  'remote_task_id':task_id,'events':[],'next_cursor':after,
                   'has_more':after<latest,'terminal_seq':state['terminal_seq']}
             rows=con.execute('SELECT seq,type,data FROM harness_events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?',
                              (task_id,after,limit)).fetchall()
@@ -164,4 +213,4 @@ class HarnessEventsMixin:
 
     def _expire_harness_events(self, con, task_id):
         con.execute('DELETE FROM harness_events WHERE task_id=?',(task_id,))
-        con.execute('UPDATE harness_event_state SET expired=1,native_bytes=0 WHERE task_id=?',(task_id,))
+        con.execute('UPDATE harness_event_state SET expired=1,native_bytes=0,text_bytes=0 WHERE task_id=?',(task_id,))

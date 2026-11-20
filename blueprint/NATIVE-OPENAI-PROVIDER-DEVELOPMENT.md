@@ -8,7 +8,7 @@
 1. 独立审计本文件，修正具体阻断后再编码。
 2. 新增 `code/src/native_harness_api/openai_provider.py`，只做标准入口身份、原 Bridge 查询/提交/观察及标准 SSE 投影。复用 `Facade` 的已有鉴权/绑定校验、`contracts` 规范化/envelope/checked_task/completion、`event_contract.project_events`。不复制 Adapter、Node 或 Bridge 的账本实现。
 3. `http_server.py` 增加一个明确 SSE body 类型，复用现有鉴权前 body 解析/HTTP 错误处理；普通 JSON 返回原行为不变。逐帧 flush、写超时 5 秒且不超过观察期限，断线关闭生成器但不改任务。SSE 不发送 Content-Length，使用 Connection:close，`Content-Type:text/event-stream`、`Cache-Control:no-store`、`X-Accel-Buffering:no`。
-4. `NativeFacadeConfig` 增加 `ingress`：缺省 native（旧行为），显式 openai 构造新 Provider。沿用 `NATIVE_FACADE_TOKEN` 环境变量的已有 credential 读取，不自动生成/保存/打印密钥，不增加凭据数据库。Bridge source token 与 provider token 必须不同。只有普通入口 `wait_seconds` 可到 300 秒，示例/新生成配置设 180；旧 native 保留 30 秒上限。
+4. `NativeFacadeConfig` 增加 `ingress`：缺省 native（旧行为），显式 openai 构造新 Provider。沿用 `NATIVE_FACADE_TOKEN` 环境变量的已有 credential 读取，不自动生成/保存/打印密钥，不增加凭据数据库。Bridge source token 与 provider token 必须不同。普通入口默认观察等待 2700 秒、最大 7200 秒；旧 native 保留 10 秒默认及 30 秒上限。
 5. `prepare_native_deployment.py` 新增 v2 普通 provider specification：原 v2 去掉 `user_id/api_key_id`，加入 `ingress:"openai"`。其余 source/ledger/target/目录模型不变；owner=`["provider", identities.source]`。生成原 `bridge.json`、`facade.json`、`windows-node.json`、identity 文件，另输出无秘密的 `openai-provider.json` 配置说明，**不输出或要求** `sub2api.native-harness.yaml`。旧 spec 结构/输出不变。
 6. `quick_start.write_connection` 新连接默认用该标准 spec，只问 Bridge origin/目录，不再问 Sub2数字ID；保留已存在配置优先恢复。半成品连接检测同时识别新旧说明文件，不覆盖重建。打包 allowlist 加入新的接入说明，源码模块由既有 tracked allowlist 自动纳入；不换 vendor 资产。
 7. 同步 README、AGENTS 当前入口说明及 `code/docs/OPENAI_PROVIDER.md`、HTTP合同/状态导航。旧历史文档只加准确指向，不大规模改写旧审计。无需重构全部旧 source package 工具，旧三仓包明确是 legacy 专用路径。
@@ -18,7 +18,7 @@
 
 - 先 Bearer 鉴权，再路径/输入校验，再任何 Bridge IO。支持路径仅 models 和 chat/completions，未知 API 404。
 - Provider只允许一个 credential→一个配置 owner，固定资源域；只列当前模式允许的 binding。客户端内部身份头完全忽略。`user` 校验后沿用 normalize_request忽略，不参与digest。
-- 输入先检查 stream 为严格 bool；stream_options仅允许 include_usage 严格 bool且要求stream=true；去掉stream_options、把stream置false，再调用现有normalize_request。随后要求一条user纯文本消息。unsupported字段保留400及param，不能静默丢弃模型参数。
+- 输入先检查 stream 为严格 bool；stream_options仅允许 include_usage 严格 bool，流式同键恢复时可在 stream=false 下保留并忽略；规范化时移除stream_options、把stream置false，再调用现有normalize_request。随后要求一条user纯文本消息。unsupported字段保留400及param，不能静默丢弃模型参数。
 - **execution digest不包含stream或stream_options或user**；因此直接相同key可切 stream true/false、include_usage true/false读取同任务。model/messages/n语义改变返回IDEMPOTENCY_CONFLICT。不会为每一种观察模式新建任务。
 - 可选 Idempotency-Key必须单头、非空、有限长度（最多256个ASCII可见字符）。operation=`provider-`+SHA256(key)，身份仍含固定source/owner；无头时`provider-`+随机UUID。相同正文无key必须是独立operation。
 - `lookup(identity.origin_key)`先于准入/binding当前可用性检查。存在时 `checked_task`验证原归属、请求摘要、ledger，并保存其中原binding摘要和task_id供所有后续观察对照；不存在才检查accepting_new和当前binding、执行一次submit。新submit回执与所选binding核对。不另建route tombstone/队列。
@@ -41,6 +41,8 @@
 6. keepalive只是注释，观察到期/队列无进展不生成空成功。每次观察只向Bridge取页/同task，绝不再次submit。
 7. 不支持正游标恢复；`Last-Event-ID`非空非0提前400，无新准入。0仅允许直接有稳定key且已有任务的只读回放；缺任务不创建。新模式不支持native-events协议头/私有事件路由，不把headers当权限。
 8. 输出与请求沿用现有字节限制，Bridge每页最多8个有界事件；不新增无限缓冲，旧HTTP JSON路径不受影响。
+
+SSE仅由 `stream:true` 选择，普通JSON保持原形。Provider 每250ms读取事件页，只有在15秒无正文更新时发送保活注释。WorkBuddy 尾部追加使用 v2 `text_delta`，替换仍走快照；v1 历史回放保持不变。Node WorkBuddy target 的新普通 Provider 配置默认执行2400秒（40分钟，上限3600），Codex 与旧非 Provider 配置保持120秒；Provider 默认观察2700秒（45分钟，上限7200）。有界接收预算为ACP 65536帧/64MiB、单帧262144字节；事件预算4096条/16MiB task、64MiB全局；文本262144 UTF-8字节。泵合并尚未发送的相邻增量，热路径不再逐chunk拼接全量文本。有限预算不承诺任意高频连续30分钟；超限或改写仍失败关闭，不输出成功终帧。
 
 unknown用量无usage字段（包括流），include_usage只是被接受的请求偏好，不是制造用量的许可。不能用`usage:null/{}`作为终态标记。
 

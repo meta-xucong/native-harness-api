@@ -432,7 +432,8 @@ class HarnessMixin(HarnessEventsMixin):
             source, workspace = self._scope(scope)
             con.execute('INSERT OR REPLACE INTO harness_heartbeats VALUES(?,?,?,?,?,?,?)',
                         (source, workspace, node, executor, self.clock(), value.state, canonical(value.binding_digests)))
-            return {'accepted': True, 'heartbeat_timeout_seconds': 90, 'harness_contract': CONTRACT}
+            return {'accepted': True, 'heartbeat_timeout_seconds': 90, 'harness_contract': CONTRACT,
+                    'native_event_upload_versions': [1, 2]}
 
     def _harness_presence(self, con, source, workspace, node, executor):
         config = self.harness

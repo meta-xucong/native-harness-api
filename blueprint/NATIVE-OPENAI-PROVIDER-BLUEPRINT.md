@@ -44,11 +44,11 @@ Provider 继续只监听 IPv4 loopback；现有反向代理负责 TLS，容器�
 
 - `GET /v1/models`：Bearer 鉴权，只列已配置、允许新准入的真实别名（fixture 用 synthetic 名）；标准 model 对象有 id/object/created/owned_by。
 - `POST /v1/chat/completions`：同一 Bearer 鉴权，不需要专制内部头。支持一个非空 `user` 纯文本 message，`n=1`，`stream` 缺省/false/true，忽略可选 user 字符串；继承请求/结果预算。
-- 接受 `stream_options: {include_usage: true|false}`（仅流式）；这是原生 Sub2API 流请求自动加入的字段，不保证存在真实用量。其他未知字段、system/developer、多轮、tools、图片/音频、采样参数明确 400，不能悄悄拼接/丢弃成伪模型语义。
+- 接受 `stream_options: {include_usage: true|false}`；这是原生 Sub2API 流请求自动加入的字段，也可保留在同键 `stream:false` 恢复请求中，但不会产生真实用量。其他未知字段、system/developer、多轮、tools、图片/音频、采样参数明确 400，不能悄悄拼接/丢弃成伪模型语义。
 - `/v1/responses` 等未实现路由明确 404。不要用路由探测触发推理；Sub2API 用其现成 `extra.openai_responses_mode=force_chat_completions`。
 - 非流成功返回现有经过 native_completion/model_evidence 验证的 Chat Completion，输出为空/未确认/模型不符不成功。原生已执行工具不会变成远端 tool_calls。
 - HTTP 错误沿用 OpenAI 风格 `{error:{message,type,code,param?}}`。新入口等待到期/已受理的观察失败返回明确错误，不取消、不重新执行；客户端断线同样只停观察。
-- 单次观察等待默认 180 秒、最大 300 秒，内部轮询/写出有界。不是原生执行超时；原任务及其活性由 Bridge/Node 管理。
+- 普通 Provider 单次观察等待默认 2700 秒（45 分钟）、最大 7200 秒（2 小时）；新生成的 WorkBuddy target 执行超时默认 2400 秒（40 分钟）、最大 3600 秒。旧 native ingress 的默认值和上限不变。客户端及代理需覆盖观察预算；流式连接在无文本更新时每 15 秒发保活注释。观察预算不是原生执行超时；到期只停止 HTTP 观察，不取消原任务，活性由 Bridge/Node 管理。
 
 这是受限 Chat Completions provider，普通客户端必须按上述能力调用。不会声称任意聊天 UI 或原生 Sub2API 的所有探测/默认测试 payload 都已支持。
 
@@ -65,14 +65,15 @@ Provider 继续只监听 IPv4 loopback；现有反向代理负责 TLS，容器�
 
 ## 5. 标准流与快照改写
 
-继续读取 Bridge `native-events-v1` 权威事件，但普通入口只输出标准 `data:` SSE，`chat.completion.chunk / choices.delta`。不把内部 native 命名事件冒充 OpenAI SSE，也不需要 Sub2API 新解析器。
+继续读取 Bridge `native-events-v1/v2` 持久事件，但普通入口只输出标准 `data:` SSE，`chat.completion.chunk / choices.delta`。不把内部 native 命名事件冒充 OpenAI SSE，也不需要 Sub2API 新解析器。
 
-- 验证任务身份及绑定后开始流；按需发送 role 和心跳注释，不把状态/心跳拼进回答。
+- 调用方必须请求 `stream:true` 才获得 SSE；`stream:false` 保持标准 JSON。验证任务身份及绑定后开始流；读取周期为 250 毫秒，无新文本时最多每 15 秒发心跳注释，不把状态/心跳拼进回答。
 - 仅当下一快照以已发正文为前缀时，输出新增后缀。native snapshot 不是 token 计量，也不是必须逐字到达的 token 流。
 - 缩短/改写/最终正文不一致：输出标准 error `NATIVE_STREAM_REWRITE_REQUIRED` 后关闭；**不发 finish_reason、不发 usage、不发 [DONE]**。不能把更正内容追加到旧正文。
 - 仅经过终态、模型、非空结果验证并与已发送文本一致，才发最终剩余文本/refusal、finish_reason=stop 和 [DONE]。终态前 EOF/观察失败都不是成功。
 - 直接稳定 key 调用者可改 stream=false 读同任务权威结果；经原生 Sub2API 因 key 不透传不能承诺同样恢复。标准流不提供正游标续传。
 - 旧 `ingress:native` 的内部事件、专用双流与恢复不变；新普通模式不暴露该私有事件路由。
+- WorkBuddy 事件上传采用显式 v2 增量合同：尾部追加用 `text_delta`，更正用替换快照；source v2 读页保留增量，v1 历史快照仍可读。每任务最多4096个原生事件、16 MiB，Native ACP 接收最多65536帧/64 MiB、单帧262144字节，文本仍限262144 UTF-8字节。执行预算默认40分钟（上限60分钟），Provider 观察默认45分钟（上限2小时）。有限预算不等于保证任意高频输出连续30分钟；超过预算明确失败，不伪造完成。
 
 ## 6. 用量和商业边界
 

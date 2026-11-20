@@ -55,10 +55,10 @@ class DeploymentTests(unittest.TestCase):
   config=NativeFacadeConfig.from_value(self.plan['facade.json']);calls=[]
   def request(_self,method,path,payload=None):
    calls.append((method,path))
-   if path=='/bridge/v1/capabilities':return {'harness_contract':'native-harness-bridge-v1','ledger_instance':'ledger-test'}
+   if path=='/bridge/v1/capabilities':return {'harness_contract':'native-harness-bridge-v1','ledger_instance':'ledger-test','native_event_upload_versions':[1,2],'native_event_read_formats':['v1','v2']}
    return {'object':'list','data':[]}
   from native_harness_api.contracts import CONTRACT
-  def capabilities(_self):calls.append(('GET','/bridge/v1/capabilities'));return {'harness_contract':CONTRACT,'ledger_instance':'ledger-test'}
+  def capabilities(_self):calls.append(('GET','/bridge/v1/capabilities'));return {'harness_contract':CONTRACT,'ledger_instance':'ledger-test','native_event_upload_versions':[1,2],'native_event_read_formats':['v1','v2']}
   with patch('public_harness_preflight.BridgeClient.capabilities',capabilities),patch('public_harness_preflight.HTTPTransport.request',request):
    result=check(config,{'NATIVE_BRIDGE_SOURCE_TOKEN':'s'*32,'NATIVE_FACADE_TOKEN':'f'*32})
   self.assertEqual(calls,[('GET','/bridge/v1/capabilities'),('GET','/v1/models')]);self.assertFalse(result['inference_started']);self.assertFalse(result['native_account_verified'])

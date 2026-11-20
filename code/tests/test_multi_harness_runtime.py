@@ -90,6 +90,18 @@ class MultiRuntimeTests(unittest.TestCase):
             v=dict(self.value);v[key]=value
             with self.subTest(key=key),self.assertRaises(ValueError):MultiHarnessConfig.from_value(v)
 
+    def test_per_target_execution_timeout_does_not_extend_codex(self):
+        config=MultiHarnessConfig.from_value(dict(self.value,target_execution_timeouts={'workbuddy-test':2400}))
+        workbuddy,_=config.resolve(config.configured_bindings[0])
+        codex,_=config.resolve(config.configured_bindings[1])
+        self.assertEqual(workbuddy.__self__.execution_timeout,2400)
+        self.assertEqual(codex.keywords['execution_timeout'],120)
+        for timeouts in ({'workbuddy-missing':2400}, {'workbuddy-test':True},
+                         {'codex-test':2400},
+                         {'workbuddy-test':3601}, []):
+            with self.subTest(timeouts=timeouts),self.assertRaises(ValueError):
+                MultiHarnessConfig.from_value(dict(self.value,target_execution_timeouts=timeouts))
+
     def test_server_only_no_recipe_disclosure(self):
         v={k:v for k,v in self.value.items() if k not in ('targets','data_dir')}
         v.update(adapter='facade_only',bindings=[b.wire() for b in self.config.configured_bindings])

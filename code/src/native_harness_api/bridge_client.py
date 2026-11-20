@@ -47,7 +47,7 @@ class HTTPTransport:
 
     def request(self, method, path, payload=None, *, extra_headers=None):
         query_ok = (method == "GET" and re.fullmatch(
-            r"/bridge/v1/tasks/[A-Za-z0-9_.:-]+/harness-events\?after=(0|[1-9][0-9]{0,15})&limit=8", path))
+            r"/bridge/v1/tasks/[A-Za-z0-9_.:-]+/harness-events\?after=(0|[1-9][0-9]{0,15})&limit=8(?:&format=v2)?", path))
         if not path.startswith("/") or path.startswith("//") or ("?" in path and not query_ok) or "#" in path:
             raise ValueError("Invalid internal path")
         headers = {"Authorization": "Bearer " + self.token, "Accept": "application/json"}
@@ -123,7 +123,9 @@ class BridgeClient:
     def capabilities(self):
         result = self.http.request("GET", "/bridge/v1/capabilities")
         if (not isinstance(result, dict) or result.get("harness_contract") != CONTRACT
-                or result.get("ledger_instance") != self.ledger_instance):
+                or result.get("ledger_instance") != self.ledger_instance
+                or result.get("native_event_upload_versions") != [1, 2]
+                or result.get("native_event_read_formats") != ["v1", "v2"]):
             raise ChannelError("BRIDGE_HARNESS_EXTENSION_REQUIRED", 503, accepted=False)
         return result
 
@@ -139,11 +141,16 @@ class BridgeClient:
         self.capabilities()
         return self.http.request("POST", "/bridge/v1/tasks", payload)
 
-    def events(self, task_id, cursor):
+    def events(self, task_id, cursor, *, format="v1"):
         from .event_contract import parse_cursor
+        if format not in ("v1", "v2"):
+            raise ValueError("Invalid native event format")
         cursor = parse_cursor(str(cursor))
-        return self.http.request("GET", "/bridge/v1/tasks/" + self.key(task_id)
-                                 + "/harness-events?after=" + str(cursor) + "&limit=8")
+        path = ("/bridge/v1/tasks/" + self.key(task_id) + "/harness-events?after="
+                + str(cursor) + "&limit=8")
+        if format == "v2":
+            path += "&format=v2"
+        return self.http.request("GET", path)
 
     def task(self, task_id):
         return self.http.request("GET", "/bridge/v1/tasks/" + self.key(task_id))
@@ -154,8 +161,13 @@ class NodeClient:
         self.http = HTTPTransport(base_url, token, **transport_options)
 
     def heartbeat(self, state, binding_digests):
-        return self.http.request("POST", "/bridge/node/v1/harness-heartbeat",
-                                 {"state": state, "binding_digests": binding_digests})
+        result = self.http.request("POST", "/bridge/node/v1/harness-heartbeat",
+                                   {"state": state, "binding_digests": binding_digests})
+        if (not isinstance(result, dict) or result.get("accepted") is not True
+                or result.get("harness_contract") != CONTRACT
+                or result.get("native_event_upload_versions") != [1, 2]):
+            raise ChannelError("BRIDGE_HARNESS_EVENT_V2_REQUIRED", 503, accepted=False)
+        return result
 
     def next_task(self):
         value = self.http.request("GET", "/bridge/node/v1/tasks/next")
@@ -187,7 +199,8 @@ class NodeClient:
         if type(event_seq) is not int or not 1 <= event_seq <= MAX_EVENTS:
             raise ValueError("LIVE_EVENT_SEQUENCE_INVALID")
         receipt = self.http.request("POST", f"/bridge/node/v1/tasks/{BridgeClient.key(task_id)}/harness-event",
-            {"claim_id": claim_id, "start_grant_id": grant_id, "event_seq": event_seq, "event": event})
+            {"claim_id": claim_id, "start_grant_id": grant_id, "event_seq": event_seq,
+             "event_schema_version": 2, "event": event})
         expected = {"remote_task_id": task_id, "claim_id": claim_id, "start_grant_id": grant_id,
                     "event_seq": event_seq, "accepted": True}
         if receipt != expected or type(receipt.get("event_seq")) is not int or receipt.get("accepted") is not True:
