@@ -38,11 +38,14 @@ PRODUCT = {'state': 'ready', 'mode': 'managed', 'generation': 1, 'revision': 'fi
 NODE = MODE.startswith('node_')
 if NODE:
     PRODUCT['generation'] = 2
+BOOTSTRAP_DELAY = {'initialize': .03, 'product/read': .08, 'account/read': .12, 'auth/status': .05}
 
 prompt_seen = False
 for line in sys.stdin:
     request = json.loads(line)
     method = request.get('method')
+    if MODE == 'node_timed_bootstrap' and method in BOOTSTRAP_DELAY:
+        time.sleep(BOOTSTRAP_DELAY[method])
     if MODE == 'node_late_session' and method in ('session/set_config_option', 'session/prompt'):
         raise RuntimeError('EXECUTION_AFTER_DEADLINE')
     result = {}

@@ -4,12 +4,13 @@ import time
 from .beta15_reducer import check
 from .public_sfe_session import PublicSfeSession, account, account_identity_digest, keys, product
 from .public_sfe_owned_session import PublicSfeOwnedSession
+from .stage_timing import begin_stage, end_stage
 
 
 class WorkBuddyNodeSession(PublicSfeSession):
     RETAIN_LATE_SESSION_FOR_CLOSE = True
-    _SETUP_REQUESTS = ('initialize', 'product/read', 'account/read', 'auth/status',
-                       'session/new', 'session/set_config_option')
+    _BOOTSTRAP_REQUESTS = ('initialize', 'product/read', 'account/read', 'auth/status')
+    _SETUP_REQUESTS = (*_BOOTSTRAP_REQUESTS, 'session/new', 'session/set_config_option')
     _NOT_READY_ERRORS = {
         'Server not initialized': 'server_not_initialized',
         'Workspace Product changed during request admission': 'workspace_product_changed',
@@ -55,13 +56,34 @@ class WorkBuddyNodeSession(PublicSfeSession):
         self._last_setup_step = 'launch'
         self._product_version = product_version
         self._session_new_intent_issued = False
+        self._bootstrap_timing = None
 
     def _request(self, method, params, inner=None):
         if method in self._SETUP_REQUESTS:
             self._last_setup_step = method
         if method == 'session/new':
             self._session_new_intent_issued = True
-        return super()._request(method, params, inner)
+        frame = super()._request(method, params, inner)
+        if method in self._BOOTSTRAP_REQUESTS:
+            # The next bootstrap request is constructed only after the prior
+            # response passes its current-session checks in PublicSfeSession.
+            self._end_bootstrap_timing()
+            self._bootstrap_timing = begin_stage('harness.bootstrap_rpc', method=method)
+        return frame
+
+    def _end_bootstrap_timing(self, *, raised=False):
+        end_stage(self._bootstrap_timing, raised=raised)
+        self._bootstrap_timing = None
+
+    def receive(self, frame):
+        reply = super().receive(frame)
+        if self.ready and self._bootstrap_timing is not None:
+            self._end_bootstrap_timing()
+        return reply
+
+    def fail(self, reason='transport'):
+        self._end_bootstrap_timing(raised=True)
+        return super().fail(reason)
 
     def _rpc_error_detail(self, code, message):
         if code != -32002:
@@ -131,6 +153,7 @@ class WorkBuddyNodeOwnedSession(PublicSfeOwnedSession):
         return WorkBuddyNodeSession(product_version=self.product_version, **kwargs)
 
     def _begin_close(self, deadline):
+        self.protocol._end_bootstrap_timing(raised=True)
         if (self.protocol.awaiting_session_new and not self.protocol.tick()
                 and self.protocol.failure_code == 'timeout'):
             # Leave the second half of the remaining grace for session/close and EOF.

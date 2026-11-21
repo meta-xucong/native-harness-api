@@ -68,17 +68,34 @@ class PublicSfeOwnedTests(unittest.TestCase):
     def test_workbuddy_timing_identifies_session_setup_without_leaking_content(self):
         log = StringIO()
         with redirect_stderr(log), trace_task('local-task', enabled=True):
-            result, _, transport = self.run_mode('node_success', engine_class=WorkBuddyNodeOwnedSession)
+            result, _, transport = self.run_mode('node_timed_bootstrap', engine_class=WorkBuddyNodeOwnedSession)
 
         self.assertEqual(result['outcome'], 'succeeded', result)
         self.assertEqual(transport.starts, 1)
         records = [json.loads(line) for line in log.getvalue().splitlines()]
-        self.assertEqual([row['stage'] for row in records if row['event'] == 'end'], [
+        self.assertEqual([row['stage'] for row in records
+                          if row['event'] == 'end' and row['stage'] != 'harness.bootstrap_rpc'], [
             'harness.process_start', 'harness.bootstrap', 'harness.session_new',
             'harness.model_select', 'harness.turn',
         ])
+        methods = [row for row in records if row['stage'] == 'harness.bootstrap_rpc' and row['event'] == 'end']
+        self.assertEqual([row['method'] for row in methods], ['initialize', 'product/read', 'account/read', 'auth/status'])
+        for row, minimum in zip(methods, (25, 70, 110, 45)):
+            self.assertGreaterEqual(row['elapsed_ms'], minimum)
+            self.assertIs(row['raised'], False)
+        bootstrap, = [row for row in records if row['stage'] == 'harness.bootstrap' and row['event'] == 'end']
+        self.assertGreater(bootstrap['elapsed_ms'], sum(row['elapsed_ms'] for row in methods))
         self.assertEqual({row['task_id'] for row in records}, {'local-task'})
         self.assertNotIn('synthetic', log.getvalue())
+
+    def test_bootstrap_timeout_marks_the_outstanding_rpc(self):
+        log = StringIO()
+        with redirect_stderr(log), trace_task('local-timeout', enabled=True):
+            result, _, _ = self.run_mode('node_product_timeout', timeout=1, engine_class=WorkBuddyNodeOwnedSession)
+        self.assertEqual(result['outcome'], 'indeterminate')
+        reads = [row for row in map(json.loads, log.getvalue().splitlines())
+                 if row['stage'] == 'harness.bootstrap_rpc' and row['event'] == 'end']
+        self.assertEqual([(row['method'], row['raised']) for row in reads], [('initialize', False), ('product/read', True)])
 
     def test_precancel_does_not_launch(self):
         transport = SyntheticTransport(); engine = PublicSfeOwnedSession(transport)

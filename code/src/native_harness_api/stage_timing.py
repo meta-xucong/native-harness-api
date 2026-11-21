@@ -36,19 +36,27 @@ def _emit(task_id, stage, event, **fields):
         pass
 
 
-@contextmanager
-def timed_stage(stage, **fields):
+def begin_stage(stage, **fields):
     task_id = _task_id.get()
     if task_id is None:
-        yield
-        return
-
+        return None
     _emit(task_id, stage, 'begin', **fields)
-    started = time.monotonic_ns()
+    return task_id, stage, time.monotonic_ns(), fields
+
+
+def end_stage(timing, *, raised=False):
+    if timing is not None:
+        task_id, stage, started, fields = timing
+        elapsed_ms = round((time.monotonic_ns() - started) / 1_000_000, 3)
+        _emit(task_id, stage, 'end', elapsed_ms=elapsed_ms, raised=raised, **fields)
+
+
+@contextmanager
+def timed_stage(stage, **fields):
+    timing = begin_stage(stage, **fields)
     raised = True
     try:
         yield
         raised = False
     finally:
-        elapsed_ms = round((time.monotonic_ns() - started) / 1_000_000, 3)
-        _emit(task_id, stage, 'end', elapsed_ms=elapsed_ms, raised=raised, **fields)
+        end_stage(timing, raised=raised)

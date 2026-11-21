@@ -16,6 +16,7 @@ from .native_bindings import parse_bindings, validate_bindings
 from .bridge_client import BridgeClient, NodeClient
 from .facade import Facade, Service
 from .node import Journal, NodePolicy, Runner
+from . import public_sfe_owned_session, supervised_acp_transport, workbuddy_node_session
 from .public_sfe_adapter import PublicSfeAdapter
 from .stage_timing import timed_stage
 
@@ -121,10 +122,7 @@ class NativeTrialConfig(RuntimeConfig):
             raise ValueError('One bound user prompt required')
         with timed_stage('workbuddy.load_runtime'):
             verify_assets, _, open_profile = _tools()
-            from .supervised_acp_transport import SupervisedACPTransport
-            from .public_sfe_owned_session import PublicSfeOwnedSession
             from public_harness_runtime_assets import verify_node_runtime_assets, workbuddy_command
-            from .workbuddy_node_session import WorkBuddyNodeOwnedSession
         with timed_stage('workbuddy.profile_open'):
             profile = open_profile(self.profile_root)
         begun = False
@@ -152,11 +150,12 @@ class NativeTrialConfig(RuntimeConfig):
                     profile.begin_execution()
                     if self.workbuddy_node_adapter:
                         env = profile.environment(assets['host_node'], node_runtime=True)
-                        engine = WorkBuddyNodeOwnedSession(SupervisedACPTransport(),
-                                                           product_version=assets['product_version'])
+                        engine = workbuddy_node_session.WorkBuddyNodeOwnedSession(
+                            supervised_acp_transport.SupervisedACPTransport(), product_version=assets['product_version'])
                     else:
                         env = profile.environment(assets['host_node'])
-                        engine = PublicSfeOwnedSession(SupervisedACPTransport())
+                        engine = public_sfe_owned_session.PublicSfeOwnedSession(
+                            supervised_acp_transport.SupervisedACPTransport())
                 with timed_stage('workbuddy.session_lifecycle'):
                     result = engine.run(
                         workbuddy_command(assets),

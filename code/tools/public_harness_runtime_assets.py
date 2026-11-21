@@ -9,6 +9,7 @@ from pathlib import Path
 from public_harness_catalog_assets import (AssetError, directory, regular, sha,
     tree_digest, SFE_TREE, NODE_TREE, EXE_SHA, NODE_EXE_SHA, OVERLAY_SHA)
 from native_harness_api.workbuddy_node_assets import ADAPTER_ID, NODE_EXE, NODE_ENTRY, NODE_RELEASES, PIPE_ADAPTER_ID
+from native_harness_api.stage_timing import timed_stage
 
 
 def checked_local_path(path):
@@ -52,14 +53,16 @@ def verify_node_runtime_assets(assets_root, *, adapter_id=ADAPTER_ID):
     version, pins = NODE_RELEASES[adapter_id]
     root = checked_local_path(assets_root)
     for name in ('harness', 'node'):
-        if tree_digest(root / name) != pins[name]:
-            raise AssetError('NODE_RUNTIME_TREE_MISMATCH')
+        with timed_stage(f'workbuddy.verify_{name}_tree'):
+            if tree_digest(root / name, workers=8 if os.name == 'nt' else 1) != pins[name]:
+                raise AssetError('NODE_RUNTIME_TREE_MISMATCH')
     node, launcher, product = (root / name for name in (NODE_EXE, NODE_ENTRY, 'product.json'))
-    for path, wanted in ((node, pins['node_exe_sha256']), (product, pins['product_sha256'])):
-        regular(path)
-        if sha(path) != wanted:
-            raise AssetError('NODE_RUNTIME_FILE_MISMATCH')
-    regular(launcher)
+    with timed_stage('workbuddy.verify_entry_files'):
+        for path, wanted in ((node, pins['node_exe_sha256']), (product, pins['product_sha256'])):
+            regular(path)
+            if sha(path) != wanted:
+                raise AssetError('NODE_RUNTIME_FILE_MISMATCH')
+        regular(launcher)
     return {'adapter_id': adapter_id, 'host_node': node, 'launcher': launcher,
             'product_config': product, 'product_version': version}
 
