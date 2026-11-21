@@ -24,6 +24,8 @@ OVERLAY_SHA = '65e7e270a13413de3fcdb1810cd18e3cfd0037d9e2d4d1213cc26d48c6f054ac'
 MAX_FILES = 20000
 MAX_FILE = 200 * 1024 * 1024
 MAX_TOTAL = 600 * 1024 * 1024
+DECLARATION_TREES = ('harness', 'node')
+DECLARATION_SUFFIXES = ('.d.ts', '.d.cts', '.d.mts', '.d.ts.map', '.d.cts.map', '.d.mts.map')
 
 class AssetError(RuntimeError):
     pass
@@ -144,7 +146,51 @@ def extract_zip(archive, target, expected_sha):
                     _write(target, m.filename, source, m.file_size)
     return tree_digest(target)
 
-def tree_digest(root):
+def declaration_asset(name):
+    return name.lower().endswith(DECLARATION_SUFFIXES)
+
+
+def declaration_archive_name(tree):
+    return tree + '.declarations.zip'
+
+
+def declaration_records(stream):
+    """Read and hash stored declaration members without extracting them."""
+    try:
+        with zipfile.ZipFile(stream) as bundle:
+            members = bundle.infolist()
+            if not members:
+                raise AssetError('EMPTY_DECLARATION_ARCHIVE')
+            for member in members:
+                if (member.orig_filename != member.filename or not declaration_asset(member.filename)
+                        or member.compress_type != zipfile.ZIP_STORED or member.flag_bits & 1
+                        or member.file_size != member.compress_size or member.external_attr & 0x400
+                        or not stat.S_ISREG(member.external_attr >> 16)):
+                    raise AssetError('INVALID_DECLARATION_MEMBER')
+            validate_inventory([(m.filename, m.file_size, False) for m in members])
+            records = []
+            for member in members:
+                with bundle.open(member) as source:
+                    checksum = hashlib.sha256()
+                    size = 0
+                    while chunk := source.read(1024 * 1024):
+                        checksum.update(chunk)
+                        size += len(chunk)
+                    if size != member.file_size:
+                        raise AssetError('MEMBER_SIZE_MISMATCH')
+                    records.append([member.filename, size, checksum.hexdigest()])
+            return records
+    except (zipfile.BadZipFile, UnicodeDecodeError) as error:
+        raise AssetError('INVALID_DECLARATION_ARCHIVE') from error
+
+
+def tree_manifest(records):
+    records.sort()
+    digest = hashlib.sha256(json.dumps(records, separators=(',', ':')).encode()).hexdigest()
+    return {'sha256': digest, 'files': len(records), 'bytes': sum(record[1] for record in records)}
+
+
+def tree_digest(root, *, declarations=None):
     directory(root)
     records, count, total = [], 0, 0
     for current, dirs, files in os.walk(root, followlinks=False):
@@ -158,9 +204,10 @@ def tree_digest(root):
             if count > MAX_FILES or total > MAX_TOTAL:
                 raise AssetError('TREE_LIMIT')
             records.append([path.relative_to(root).as_posix(), info.st_size, sha(path)])
-    records.sort()
-    digest = hashlib.sha256(json.dumps(records, separators=(',', ':')).encode()).hexdigest()
-    return {'sha256': digest, 'files': count, 'bytes': total}
+    if declarations is not None:
+        records.extend(declarations)
+        validate_inventory([(name, size, False) for name, size, _ in records])
+    return tree_manifest(records)
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):

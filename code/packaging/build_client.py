@@ -1,6 +1,6 @@
 """Offline complete client packager. Copies pinned assets; never executes them."""
 import argparse
-import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
@@ -13,7 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from public_harness_runtime_assets import verify_runtime_assets, verify_node_runtime_assets
 from native_harness_api.workbuddy_node_assets import CLIENT_KIND as NODE_KIND, NODE_ASSETS, NODE_ENTRY, NODE_EXE
-from public_harness_catalog_assets import tree_digest, regular, member_parts, validate_inventory, SFE_TREE, NODE_TREE, OVERLAY_SHA
+from public_harness_catalog_assets import (
+    DECLARATION_TREES, MAX_FILE, NODE_TREE, OVERLAY_SHA, SFE_TREE, declaration_archive_name,
+    declaration_asset, declaration_records, regular, tree_manifest, validate_inventory,
+)
 from build import runtime_files, read_regular, digest
 from codex_assets import verify_assets as verify_codex_assets, TREE as CODEX_TREE
 
@@ -67,6 +70,28 @@ def sources(code, revision, harness='workbuddy'):
     return {dest:root/path for path,dest in selected}
 
 
+def package_declarations(assets, files, payloads):
+    for tree in DECLARATION_TREES:
+        name = declaration_archive_name(tree)
+        archive = assets / name
+        destination = 'assets/' + name
+        if archive.exists():
+            files[destination] = archive
+            continue
+        prefix = 'assets/' + tree + '/'
+        declarations = sorted(name for name in files if name.startswith(prefix) and declaration_asset(name))
+        if not declarations:
+            continue
+        data = BytesIO()
+        with zipfile.ZipFile(data, 'w') as packed:
+            for name in declarations:
+                member = zipfile.ZipInfo(name[len(prefix):])
+                member.create_system = 3
+                member.external_attr = 0o100644 << 16
+                packed.writestr(member, read_regular(files.pop(name)))
+        payloads[destination] = data.getvalue()
+
+
 def build_client(code, assets, runtime_zip, output, revision, *, harness='workbuddy'):
     code,assets,output = Path(code).resolve(),Path(assets),Path(output)
     if harness not in ('workbuddy', 'codex', 'workbuddy-node'): raise ValueError('Unknown harness')
@@ -79,21 +104,23 @@ def build_client(code, assets, runtime_zip, output, revision, *, harness='workbu
                                   ('harness/package-lock.json', 'workbuddy-node-package-lock.json')):
             if read_regular(assets / installed) != read_regular(code / 'packaging' / source):
                 raise ValueError('Node launch assets differ from source revision')
-    runtime = runtime_files(read_regular(Path(runtime_zip)))
-    folders = {'codex': ('',), 'workbuddy': ('sfe', 'node'), 'workbuddy-node': ('harness', 'node')}[harness]
+    payloads = runtime_files(read_regular(Path(runtime_zip)))
+    folders = {'codex': ('',), 'workbuddy': ('sfe', 'node'), 'workbuddy-node': DECLARATION_TREES}[harness]
     for folder in folders:
         for path in sorted((assets/folder).rglob('*')):
             if path.is_file():
                 regular(path)
                 files['assets/'+path.relative_to(assets).as_posix()] = path
     if harness != 'codex': files['assets/product.json'] = assets/'product.json'
+    if harness == 'workbuddy-node':
+        package_declarations(assets, files, payloads)
     sizes = [(name,path.stat().st_size,False) for name,path in files.items()]
-    sizes += [(name,len(data),False) for name,data in runtime.items()]
+    sizes += [(name,len(data),False) for name,data in payloads.items()]
     client_inventory(sizes, harness)
     hashes={}
     with output.open('xb') as stream, zipfile.ZipFile(stream,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as bundle:
-        for name in sorted(set(files)|set(runtime)):
-            data=read_regular(files[name]) if name in files else runtime[name]
+        for name in sorted(set(files)|set(payloads)):
+            data=read_regular(files[name]) if name in files else payloads[name]
             hashes[name]=digest(data)
             info=zipfile.ZipInfo(name,date_time=(1980,1,1,0,0,0));info.compress_type=zipfile.ZIP_DEFLATED
             info.create_system=3;info.external_attr=0o100644<<16
@@ -152,18 +179,26 @@ def verify_client(path):
         hashes=manifest['files']
         if set(bundle.namelist()) != set(hashes)|{MANIFEST}:raise ValueError('Incomplete client')
         actual={}
+        archives = {'assets/' + declaration_archive_name(tree): tree for tree in DECLARATION_TREES}
+        packed = {}
         for name,expected in hashes.items():
             data=bundle.read(name)
             actual[name]=(len(data),digest(data))
             if actual[name][1] != expected:raise ValueError('Client member hash mismatch')
+            if harness == 'workbuddy-node' and name in archives:
+                if len(data) > MAX_FILE:
+                    raise ValueError('Declaration archive too large')
+                packed[archives[name]] = declaration_records(BytesIO(data))
         trees = {'codex': (('', CODEX_TREE),), 'workbuddy': (('sfe', SFE_TREE), ('node', NODE_TREE))}
-        pins = (tuple((name, NODE_ASSETS[name]) for name in ('harness', 'node'))
+        pins = (tuple((name, NODE_ASSETS[name]) for name in DECLARATION_TREES)
                 if harness == 'workbuddy-node' else trees[harness])
         for folder,pin in pins:
             prefix='assets/'+(folder+'/' if folder else '')
-            records=sorted([name[len(prefix):],size,sha] for name,(size,sha) in actual.items() if name.startswith(prefix))
-            observed={'sha256':digest(json.dumps(records,separators=(',',':')).encode()),'files':len(records),'bytes':sum(r[1] for r in records)}
-            if observed!=pin:raise ValueError('Archive runtime tree mismatch')
+            records=[[name[len(prefix):],size,sha] for name,(size,sha) in actual.items() if name.startswith(prefix)]
+            if folder in packed:
+                records.extend(packed[folder])
+                validate_inventory([(name, size, False) for name, size, _ in records])
+            if tree_manifest(records)!=pin:raise ValueError('Archive runtime tree mismatch')
         if harness != 'codex':
             product_sha = NODE_ASSETS['product_sha256'] if harness == 'workbuddy-node' else OVERLAY_SHA
             if actual.get('assets/product.json', (0, None))[1] != product_sha:
@@ -171,7 +206,7 @@ def verify_client(path):
         if harness == 'workbuddy-node' and (
                 actual.get('assets/' + NODE_EXE, (0, None))[1] != NODE_ASSETS['node_exe_sha256']
                 or any(name.startswith('assets/') and not name.startswith(('assets/node/', 'assets/harness/'))
-                       and name != 'assets/product.json' for name in actual)):
+                       and name != 'assets/product.json' and name not in archives for name in actual)):
             raise ValueError('Invalid Node asset layout')
     return manifest
 

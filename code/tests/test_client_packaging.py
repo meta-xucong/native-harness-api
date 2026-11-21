@@ -1,4 +1,5 @@
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import sys
@@ -8,7 +9,8 @@ from unittest.mock import patch
 import zipfile
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'packaging'))
 import build_client as b
-from public_harness_catalog_assets import tree_digest,sha
+from public_harness_catalog_assets import AssetError, tree_digest,sha
+import public_harness_runtime_assets as runtime_assets
 class ClientPackagingTests(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name).resolve();self.assets=self.root/'assets';self.assets.mkdir();self.code=self.root/'code';self.code.mkdir()
@@ -50,3 +52,92 @@ class ClientPackagingTests(unittest.TestCase):
     if info.filename=='client.py':info.external_attr=(stat.S_IFLNK|0o777)<<16
     out.writestr(info,src.read(info.filename))
   with self.assertRaises(ValueError):b.verify_client(target)
+
+
+class WorkBuddyNodeDeclarationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.assets = self.root / 'assets'
+        self.packaging = self.root / 'code' / 'packaging'
+        self.packaging.mkdir(parents=True)
+        self.runtime = self.root / 'python.zip'
+        self.runtime.write_bytes(b'runtime archive fixture')
+        self.put(b.NODE_ENTRY, b'launcher')
+        self.put('harness/package.json', b'{}')
+        self.put('harness/package-lock.json', b'{}')
+        self.put(b.NODE_EXE, b'node')
+        self.put('product.json', b'product')
+        self.put('harness/lib/api.d.ts', b'declare const a: string')
+        self.put('node/types/index.d.mts.map', b'map')
+        self.put('harness/lib/api.js.map', b'runtime map stays')
+        self.put('harness/lib/LICENSE', b'license stays')
+        for rel, name in ((b.NODE_ENTRY, 'workbuddy-node-entry.mjs'),
+                          ('harness/package.json', 'workbuddy-node-package.json'),
+                          ('harness/package-lock.json', 'workbuddy-node-package-lock.json')):
+            (self.packaging / name).write_bytes((self.assets / rel).read_bytes())
+        pins = {name: tree_digest(self.assets / name) for name in ('harness', 'node')}
+        pins.update(node_exe_sha256=sha(self.assets / b.NODE_EXE),
+                    product_sha256=sha(self.assets / 'product.json'))
+        for change in (patch.object(b, 'NODE_ASSETS', pins),
+                       patch.dict(runtime_assets.NODE_RELEASES, {runtime_assets.ADAPTER_ID: ('fixture', pins)}),
+                       patch.object(b, 'sources', return_value={}),
+                       patch.object(b, 'runtime_files', return_value={'runtime/python.exe': b'runtime'})):
+            change.start()
+            self.addCleanup(change.stop)
+
+    def put(self, relative, value):
+        path = self.assets / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(value)
+        return path
+
+    def build(self, name):
+        result = self.root / name
+        b.build_client(self.packaging.parent, self.assets, self.runtime, result, 'a' * 40,
+                       harness='workbuddy-node')
+        return result
+
+    def test_compact_output_uses_original_tree_fingerprints(self):
+        runtime_assets.verify_node_runtime_assets(self.assets)
+        result = self.build('new.zip')
+        self.assertEqual(result.read_bytes(), self.build('again.zip').read_bytes())
+        installed = self.root / 'installed'
+        with zipfile.ZipFile(result) as bundle:
+            self.assertIn('assets/harness.declarations.zip', bundle.namelist())
+            self.assertIn('assets/node.declarations.zip', bundle.namelist())
+            self.assertNotIn('assets/harness/lib/api.d.ts', bundle.namelist())
+            self.assertIn('assets/harness/lib/api.js.map', bundle.namelist())
+            self.assertIn('assets/harness/lib/LICENSE', bundle.namelist())
+            bundle.extractall(installed)
+        runtime_assets.verify_node_runtime_assets(installed / 'assets')
+        disk_copy = installed / 'assets/harness/lib/api.d.ts'
+        disk_copy.write_bytes(b'declare const a: string')
+        with self.assertRaisesRegex(AssetError, 'DUPLICATE_MEMBER'):
+            runtime_assets.verify_node_runtime_assets(installed / 'assets')
+        disk_copy.unlink()
+        (installed / 'assets/harness.declarations.zip').unlink()
+        with self.assertRaisesRegex(AssetError, 'NODE_RUNTIME_TREE_MISMATCH'):
+            runtime_assets.verify_node_runtime_assets(installed / 'assets')
+
+    def test_manually_rehashed_declaration_fails_original_tree_pin(self):
+        original = self.build('new.zip')
+        tampered = self.root / 'tampered.zip'
+        key = 'assets/harness.declarations.zip'
+        with zipfile.ZipFile(original) as source, zipfile.ZipFile(tampered, 'x') as output:
+            changed = BytesIO()
+            with zipfile.ZipFile(BytesIO(source.read(key))) as archive, zipfile.ZipFile(changed, 'w') as replacement:
+                replacement.writestr(archive.infolist()[0], b'modified declaration')
+            manifest = json.loads(source.read(b.MANIFEST))
+            data = changed.getvalue()
+            manifest['files'][key] = hashlib.sha256(data).hexdigest()
+            for member in source.infolist():
+                if member.filename == key:
+                    output.writestr(member, data)
+                elif member.filename == b.MANIFEST:
+                    output.writestr(member, json.dumps(manifest))
+                else:
+                    output.writestr(member, source.read(member))
+        with self.assertRaisesRegex(ValueError, 'Archive runtime tree mismatch'):
+            b.verify_client(tampered)

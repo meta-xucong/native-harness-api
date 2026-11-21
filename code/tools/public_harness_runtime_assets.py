@@ -6,8 +6,10 @@ integrity verification, not an OS sandbox or protection against concurrent edits
 import ctypes
 import os
 from pathlib import Path
-from public_harness_catalog_assets import (AssetError, directory, regular, sha,
-    tree_digest, SFE_TREE, NODE_TREE, EXE_SHA, NODE_EXE_SHA, OVERLAY_SHA)
+from public_harness_catalog_assets import (
+    AssetError, DECLARATION_TREES, MAX_FILE, declaration_archive_name, declaration_records,
+    directory, regular, sha, tree_digest, SFE_TREE, NODE_TREE, EXE_SHA, NODE_EXE_SHA, OVERLAY_SHA,
+)
 from native_harness_api.workbuddy_node_assets import ADAPTER_ID, NODE_EXE, NODE_ENTRY, NODE_RELEASES, PIPE_ADAPTER_ID
 from native_harness_api.stage_timing import timed_stage
 
@@ -49,12 +51,25 @@ def verify_runtime_assets(assets_root):
                      'product_sha256': OVERLAY_SHA}}
 
 
+def node_tree_digest(root, name):
+    archive = root / declaration_archive_name(name)
+    try:
+        archive.lstat()
+    except FileNotFoundError:
+        return tree_digest(root / name)
+    if regular(archive).st_size > MAX_FILE:
+        raise AssetError('ARCHIVE_SIZE')
+    with archive.open('rb') as stream:
+        declarations = declaration_records(stream)
+    return tree_digest(root / name, declarations=declarations)
+
+
 def verify_node_runtime_assets(assets_root, *, adapter_id=ADAPTER_ID):
     version, pins = NODE_RELEASES[adapter_id]
     root = checked_local_path(assets_root)
-    for name in ('harness', 'node'):
+    for name in DECLARATION_TREES:
         with timed_stage(f'workbuddy.verify_{name}_tree'):
-            if tree_digest(root / name) != pins[name]:
+            if node_tree_digest(root, name) != pins[name]:
                 raise AssetError('NODE_RUNTIME_TREE_MISMATCH')
     node, launcher, product = (root / name for name in (NODE_EXE, NODE_ENTRY, 'product.json'))
     with timed_stage('workbuddy.verify_entry_files'):
