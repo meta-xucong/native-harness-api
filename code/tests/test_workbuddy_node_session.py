@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from native_harness_api.public_sfe_session import account_identity_digest
 from native_harness_api.harness_registry import binding_for, make_recipe
+from native_harness_api.stage_timing import trace_task
 from native_harness_api.workbuddy_node_assets import ADAPTER_ID, HOST_ARGS, LEGACY_ADAPTER_ID, NODE_RELEASES, PIPE_ADAPTER_ID
 from native_harness_api.workbuddy_node_session import WorkBuddyNodeSession
 import public_harness_recover as recovery
@@ -65,6 +66,25 @@ class WorkBuddyNodeSessionTests(unittest.TestCase):
         response(peer, status, {'authenticated': True})
         self.assertTrue(peer.ready)
         self.assertEqual(peer.restored_digest, account_identity_digest(identity()['account']))
+
+    def test_named_pipe_initialize_traces_only_two_validated_durations(self):
+        for trace_pipe, sdk_ms in ((False, 150.125), (True, 150.125), (True, True), (True, -1)):
+            with self.subTest(trace_pipe=trace_pipe, sdk_ms=sdk_ms):
+                peer = WorkBuddyNodeSession(deadline=100, clock=lambda: 0,
+                                            expected_account_digest='0' * 64, trace_pipe=trace_pipe)
+                stderr = StringIO()
+                result = dict(initialize(), _meta={'native-harness/named-pipe-timing': {
+                    'listener_ready_ms': 450, 'sdk_handshake_ms': sdk_ms, 'other': 'PRIVATE'}})
+                with patch('sys.stderr', stderr), trace_task('test-task', enabled=True):
+                    messages = unpack(response(peer, unpack(peer.start())[0], result))
+                self.assertEqual([message['method'] for message in messages], ['initialized', 'product/read'])
+                rows = [json.loads(line) for line in stderr.getvalue().splitlines()]
+                spans = [(row['stage'], row['elapsed_ms']) for row in rows if row['stage'].startswith('harness.pipe_')]
+                expected = [('harness.pipe_listener_ready', 450)] if trace_pipe else []
+                if trace_pipe and sdk_ms == 150.125:
+                    expected.append(('harness.pipe_sdk_handshake', 150.125))
+                self.assertEqual(spans, expected)
+                self.assertNotIn('PRIVATE', stderr.getvalue())
 
     def test_startup_notifications_match_the_explicit_reads(self):
         peer, read_product = self.start(expected_account_digest=None, capture_account=True)

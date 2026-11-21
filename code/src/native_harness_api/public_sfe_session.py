@@ -258,7 +258,7 @@ class PublicSfeSession:
     def cancel(self): return self._command('cancel', cleanup=True)
     def close_session(self): return self._command('close_session', cleanup=True)
 
-    def _after_initialize(self):
+    def _after_initialize(self, result):
         return (self._request('product/read', {}),)
 
     def _check_product(self, value):
@@ -332,7 +332,7 @@ class PublicSfeSession:
                 check(keys(info, ('name', 'version'), ('title',)) and info['name'] == '@genie/agent-harness' and string(info['version']))
                 check('title' not in info or type(info['title']) is str)
                 check(type(r['capabilities']) is dict and r['authMethods'] == [{'description': None, 'methodId': 'workbuddy-desktop', 'name': 'TencentCloud', 'type': 'agent'}])
-                return (self._emit(dict(jsonrpc='2.0', method='initialized', params={})), *self._after_initialize())
+                return (self._emit(dict(jsonrpc='2.0', method='initialized', params={})), *self._after_initialize(r))
             if method == 'product/read':
                 self._check_product(r)
                 return (self._request('account/read', {}),)

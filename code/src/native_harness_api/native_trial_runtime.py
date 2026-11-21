@@ -18,7 +18,8 @@ from .facade import Facade, Service
 from .node import Journal, NodePolicy, Runner
 from . import public_sfe_owned_session, supervised_acp_transport, workbuddy_node_session
 from .public_sfe_adapter import PublicSfeAdapter
-from .stage_timing import timed_stage
+from .stage_timing import timed_stage, trace_enabled
+from .workbuddy_node_assets import PIPE_ADAPTER_ID
 
 _QUARANTINED_PROFILES = []
 _QUARANTINED_ENGINES = []
@@ -150,8 +151,12 @@ class NativeTrialConfig(RuntimeConfig):
                     profile.begin_execution()
                     if self.workbuddy_node_adapter:
                         env = profile.environment(assets['host_node'], node_runtime=True)
+                        trace_pipe = self.workbuddy_node_adapter == PIPE_ADAPTER_ID and trace_enabled()
+                        if trace_pipe:
+                            env['NATIVE_HARNESS_PIPE_TIMING'] = '1'
                         engine = workbuddy_node_session.WorkBuddyNodeOwnedSession(
-                            supervised_acp_transport.SupervisedACPTransport(), product_version=assets['product_version'])
+                            supervised_acp_transport.SupervisedACPTransport(),
+                            product_version=assets['product_version'], trace_pipe=trace_pipe)
                     else:
                         env = profile.environment(assets['host_node'])
                         engine = public_sfe_owned_session.PublicSfeOwnedSession(

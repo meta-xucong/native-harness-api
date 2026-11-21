@@ -26,7 +26,7 @@ function rpcError(error) {
     message: 'WorkBuddy Client request failed' };
 }
 
-export async function relay({ createClient, endpoint, input, send }) {
+export async function relay({ createClient, endpoint, input, send, listenerReadyMs }) {
   const reader = createInterface({ input, crlfDelay: Infinity });
   const early = [];
   const peerRequests = new Map();
@@ -76,14 +76,25 @@ export async function relay({ createClient, endpoint, input, send }) {
         for (const event of ['elicitation/create', 'session/request_permission']) {
           client.on(event, (request, context) => reverseRequest(event, request, context));
         }
+        const handshakeStart = listenerReadyMs === undefined ? undefined : performance.now();
         await client.connect(endpoint);
+        const sdkHandshakeMs = handshakeStart === undefined ? undefined : performance.now() - handshakeStart;
         void client.connection.closed.then(() => {
           if (!closing) {
             lostConnection = true;
             reader.close();
           }
         });
-        output({ id, result: client.initialization });
+        const initialization = client.initialization;
+        const meta = initialization?._meta;
+        const canExtendMeta = meta == null || (typeof meta === 'object' && !Array.isArray(meta));
+        const result = sdkHandshakeMs !== undefined && initialization && typeof initialization === 'object'
+          && !Array.isArray(initialization) && canExtendMeta
+          ? { ...initialization, _meta: { ...meta, 'native-harness/named-pipe-timing': {
+            listener_ready_ms: listenerReadyMs, sdk_handshake_ms: sdkHandshakeMs,
+          } } }
+          : initialization;
+        output({ id, result });
       } else if (method === 'initialized' && client && !initialized) {
         // The official Client already sent initialized. The Python peer now
         // expects the managed Account and Product notifications in wire order.
@@ -163,8 +174,10 @@ async function main(launcher, args) {
       }
       await delay(40);
     }
+    // The monotonic origin here is the local adapter's process start.
+    const listenerReadyMs = process.env.NATIVE_HARNESS_PIPE_TIMING === '1' ? performance.now() : undefined;
     await relay({ createClient, endpoint: { url, headers: { Authorization: 'Bearer ' + token }, timeoutMs: 90000 },
-      input: process.stdin, send: (message) => process.stdout.write(JSON.stringify(message) + '\n') });
+      input: process.stdin, listenerReadyMs, send: (message) => process.stdout.write(JSON.stringify(message) + '\n') });
   } finally {
     child?.stdin.end();
     const code = exit ? await exit : null;

@@ -1,14 +1,11 @@
 """Pinned public assets, data-only acquisition. No automatic entry point or hooks."""
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
-from itertools import batched
 import json
 import os
 from pathlib import Path
 import re
 import stat
 import tarfile
-from threading import Lock
 import time
 import urllib.request
 import zipfile
@@ -147,37 +144,20 @@ def extract_zip(archive, target, expected_sha):
                     _write(target, m.filename, source, m.file_size)
     return tree_digest(target)
 
-def tree_digest(root, *, workers=1):
+def tree_digest(root):
     directory(root)
-    count = total = 0
-    budget = Lock()
-
-    def paths():
-        for current, dirs, files in os.walk(root, followlinks=False):
-            folder = Path(current)
-            for name in dirs:
-                directory(folder / name)
-            for name in files:
-                yield folder / name
-
-    def inspect(path):
-        nonlocal count, total
-        info = regular(path)
-        with budget:
+    records, count, total = [], 0, 0
+    for current, dirs, files in os.walk(root, followlinks=False):
+        for name in dirs:
+            directory(Path(current) / name)
+        for name in files:
+            path = Path(current) / name
+            info = regular(path)
             count += 1
             total += info.st_size
             if count > MAX_FILES or total > MAX_TOTAL:
                 raise AssetError('TREE_LIMIT')
-        return [path.relative_to(root).as_posix(), info.st_size, sha(path)]
-
-    if workers == 1:
-        records = list(map(inspect, paths()))
-    else:
-        records = []
-        # Keep pending filesystem work small even for the complete release tree.
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for batch in batched(paths(), 4 * workers):
-                records.extend(pool.map(inspect, batch))
+            records.append([path.relative_to(root).as_posix(), info.st_size, sha(path)])
     records.sort()
     digest = hashlib.sha256(json.dumps(records, separators=(',', ':')).encode()).hexdigest()
     return {'sha256': digest, 'files': count, 'bytes': total}

@@ -37,20 +37,20 @@ class AssetsTests(unittest.TestCase):
   r=a.verify_runtime_assets(self.root);r['pins']['sfe_tree']['files']=0
   self.assertGreater(a.verify_runtime_assets(self.root)['pins']['sfe_tree']['files'],0)
 
- def test_parallel_tree_keeps_fingerprint_content_and_link_checks(self):
+ def test_tree_keeps_fingerprint_content_and_link_checks(self):
   root = self.root / 'node'
   expected = tree_digest(root)
-  self.assertEqual(tree_digest(root, workers=4), expected)
+  self.assertEqual(tree_digest(root), expected)
   before = self.node.stat()
   self.node.write_bytes(b'changed')  # Same length as the original fixture.
   os.utime(self.node, ns=(before.st_atime_ns, before.st_mtime_ns))
-  self.assertNotEqual(tree_digest(root, workers=4), expected)
+  self.assertNotEqual(tree_digest(root), expected)
   alias = self.node.with_name('alias.exe')
   os.link(self.node, alias)
   with self.assertRaisesRegex(AssetError, 'UNSAFE_FILE'):
-   tree_digest(root, workers=4)
+   tree_digest(root)
 
- def test_parallel_tree_keeps_aggregate_budget(self):
+ def test_tree_keeps_aggregate_budget(self):
   with patch('public_harness_catalog_assets.MAX_TOTAL', 1):
    with self.assertRaisesRegex(AssetError, 'TREE_LIMIT'):
-    tree_digest(self.root / 'node', workers=4)
+    tree_digest(self.root / 'node')

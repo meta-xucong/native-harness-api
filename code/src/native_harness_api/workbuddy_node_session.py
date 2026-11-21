@@ -4,7 +4,7 @@ import time
 from .beta15_reducer import check
 from .public_sfe_session import PublicSfeSession, account, account_identity_digest, keys, product
 from .public_sfe_owned_session import PublicSfeOwnedSession
-from .stage_timing import begin_stage, end_stage
+from .stage_timing import begin_stage, end_stage, record_stage
 
 
 class WorkBuddyNodeSession(PublicSfeSession):
@@ -46,7 +46,8 @@ class WorkBuddyNodeSession(PublicSfeSession):
         'Workspace Product provisioning is unavailable': 'product_provision_required',
     }
 
-    def __init__(self, *, expected_account_digest, capture_account=False, product_version='5.9.3', **kwargs):
+    def __init__(self, *, expected_account_digest, capture_account=False, product_version='5.9.3',
+                 trace_pipe=False, **kwargs):
         super().__init__(expected_account_digest='0' * 64 if capture_account else expected_account_digest, **kwargs)
         self._capture_account = capture_account
         self.identity = None
@@ -55,6 +56,7 @@ class WorkBuddyNodeSession(PublicSfeSession):
         self._restoring = False
         self._last_setup_step = 'launch'
         self._product_version = product_version
+        self._trace_pipe = trace_pipe
         self._session_new_intent_issued = False
         self._bootstrap_timing = None
 
@@ -90,7 +92,15 @@ class WorkBuddyNodeSession(PublicSfeSession):
             return None
         return self._NOT_READY_ERRORS.get(message, 'other')
 
-    def _after_initialize(self):
+    def _after_initialize(self, result):
+        if self._trace_pipe:
+            timing = (result.get('_meta') or {}).get('native-harness/named-pipe-timing')
+            if type(timing) is dict:
+                for field, stage in (('listener_ready_ms', 'harness.pipe_listener_ready'),
+                                     ('sdk_handshake_ms', 'harness.pipe_sdk_handshake')):
+                    elapsed = timing.get(field)
+                    if type(elapsed) in (int, float) and 0 <= elapsed <= 3600000:
+                        record_stage(stage, elapsed_ms=elapsed)
         # Read the managed state directly. The updated notifications describe
         # commits; they are not a startup snapshot and may not be published
         # when the existing account is already present.
@@ -145,12 +155,13 @@ class WorkBuddyNodeSession(PublicSfeSession):
 
 
 class WorkBuddyNodeOwnedSession(PublicSfeOwnedSession):
-    def __init__(self, transport, *, product_version='5.9.3'):
+    def __init__(self, transport, *, product_version='5.9.3', trace_pipe=False):
         super().__init__(transport)
         self.product_version = product_version
+        self.trace_pipe = trace_pipe
 
     def _make_protocol(self, **kwargs):
-        return WorkBuddyNodeSession(product_version=self.product_version, **kwargs)
+        return WorkBuddyNodeSession(product_version=self.product_version, trace_pipe=self.trace_pipe, **kwargs)
 
     def _begin_close(self, deadline):
         self.protocol._end_bootstrap_timing(raised=True)

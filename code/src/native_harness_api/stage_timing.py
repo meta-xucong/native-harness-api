@@ -13,6 +13,10 @@ _task_id = ContextVar('timing_task_id', default=None)
 _output_lock = Lock()
 
 
+def trace_enabled():
+    return _task_id.get() is not None
+
+
 @contextmanager
 def trace_task(task_id, *, enabled):
     token = _task_id.set(task_id if enabled else None)
@@ -49,6 +53,12 @@ def end_stage(timing, *, raised=False):
         task_id, stage, started, fields = timing
         elapsed_ms = round((time.monotonic_ns() - started) / 1_000_000, 3)
         _emit(task_id, stage, 'end', elapsed_ms=elapsed_ms, raised=raised, **fields)
+
+
+def record_stage(stage, *, elapsed_ms):
+    task_id = _task_id.get()
+    if task_id is not None:
+        _emit(task_id, stage, 'end', elapsed_ms=round(elapsed_ms, 3), raised=False)
 
 
 @contextmanager

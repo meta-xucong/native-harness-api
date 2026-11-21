@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { relay } from '../tools/workbuddy_named_pipe.mjs';
 
-function fixture() {
+function fixture({ listenerReadyMs, meta, connectDelay = 0 } = {}) {
   const input = new PassThrough();
   const output = [];
   const listeners = {};
@@ -13,9 +18,11 @@ function fixture() {
   const client = {
     on(method, callback) { listeners[method] = callback; },
     connection: { closed: ended.promise },
-    initialization: { protocolVersion: 1, serverInfo: { name: 'sdk-fixture' } },
+    initialization: { protocolVersion: 1, serverInfo: { name: 'sdk-fixture' },
+      ...(meta === undefined ? {} : { _meta: meta }) },
     async connect() {
       operations.push('connect');
+      if (connectDelay) await delay(connectDelay);
       listeners['account/updated']({ fixture: 'account' });
       listeners['product/updated']({ fixture: 'product' });
     },
@@ -30,7 +37,8 @@ function fixture() {
       async close() { throw Object.assign(new Error('private data'), { code: -32602 }); },
     },
   };
-  const done = relay({ createClient: () => client, endpoint: {}, input, send: (message) => output.push(message) });
+  const done = relay({ createClient: () => client, endpoint: {}, input, listenerReadyMs,
+    send: (message) => output.push(message) });
   const send = (message) => input.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
   const receive = async (index) => {
     for (let attempt = 0; attempt < 100 && !output[index]; attempt++) await delay(5);
@@ -71,4 +79,76 @@ test('a lost pipe terminates the adapter without a second connection or prompt',
   await failure;
   io.input.end();
   assert.deepEqual(io.operations, ['connect', 'close']);
+});
+
+test('traces listener readiness separately from SDK connect and preserves existing metadata', async () => {
+  const io = fixture({ listenerReadyMs: 400, connectDelay: 50, meta: { fixture: true } });
+  const { result } = await io.receive(0);
+  io.input.end();
+  await io.done;
+  assert.equal(result._meta.fixture, true);
+  const spans = result._meta['native-harness/named-pipe-timing'];
+  assert.equal(spans.listener_ready_ms, 400);
+  assert.ok(spans.sdk_handshake_ms >= 40);
+  const untraced = fixture({ meta: { fixture: true } });
+  const response = await untraced.receive(0);
+  untraced.input.end();
+  await untraced.done;
+  assert.deepEqual(response.result._meta, { fixture: true });
+});
+
+test('measures both phases through the Windows relay launch path', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'native-pipe-timing-'));
+  assert.equal(dirname(root), resolve(tmpdir()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sdk = join(root, 'package', 'lib', 'client');
+  await mkdir(sdk, { recursive: true });
+  await writeFile(join(root, 'package', 'package.json'), '{"type":"module"}');
+  await writeFile(join(sdk, 'public.js'), String.raw`
+import { createConnection } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
+
+export function createClient() {
+  const ended = Promise.withResolvers();
+  return {
+    on() {},
+    connection: { closed: ended.promise },
+    initialization: { protocolVersion: 1, serverInfo: { name: 'sdk-fixture' } },
+    async connect({ url }) {
+      const pipe = '\\\\.\\pipe\\' + url.split('/').at(-2).slice(0, -1);
+      await new Promise((resolve, reject) => {
+        const socket = createConnection(pipe);
+        socket.once('connect', () => { socket.destroy(); resolve(); });
+        socket.once('error', reject);
+      });
+      await delay(150);
+    },
+    async close() { ended.resolve(); },
+  };
+}
+`);
+  const launcher = join(root, 'fixture.mjs');
+  await writeFile(launcher, String.raw`
+import { createServer } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const url = process.argv[process.argv.indexOf('--listen') + 1];
+const pipe = '\\\\.\\pipe\\' + url.split('/').at(-2).slice(0, -1);
+const server = createServer((socket) => socket.end());
+process.on('SIGINT', () => server.close());
+await delay(275);
+server.listen(pipe);
+`);
+  const relayPath = fileURLToPath(new URL('../tools/workbuddy_named_pipe.mjs', import.meta.url));
+  const output = await new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [relayPath, launcher],
+      { cwd: root, env: { ...process.env, NATIVE_HARNESS_PIPE_TIMING: '1' }, windowsHide: true, timeout: 20000 },
+      (error, stdout) => error ? reject(error) : resolve(stdout));
+    child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize',
+      params: { protocolVersion: 1, capabilities: {} } }) + '\n');
+  });
+  const timing = JSON.parse(output).result._meta['native-harness/named-pipe-timing'];
+  assert.ok(timing.listener_ready_ms >= 275);
+  assert.ok(timing.sdk_handshake_ms >= 140);
+  assert.equal((await readdir(root)).some((file) => file.endsWith('.token')), false);
 });

@@ -54,7 +54,7 @@ def verify_node_runtime_assets(assets_root, *, adapter_id=ADAPTER_ID):
     root = checked_local_path(assets_root)
     for name in ('harness', 'node'):
         with timed_stage(f'workbuddy.verify_{name}_tree'):
-            if tree_digest(root / name, workers=8 if os.name == 'nt' else 1) != pins[name]:
+            if tree_digest(root / name) != pins[name]:
                 raise AssetError('NODE_RUNTIME_TREE_MISMATCH')
     node, launcher, product = (root / name for name in (NODE_EXE, NODE_ENTRY, 'product.json'))
     with timed_stage('workbuddy.verify_entry_files'):
