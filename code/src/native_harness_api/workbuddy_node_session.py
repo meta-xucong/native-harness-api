@@ -97,6 +97,9 @@ class WorkBuddyNodeSession(PublicSfeSession):
             timing = (result.get('_meta') or {}).get('native-harness/named-pipe-timing')
             if type(timing) is dict:
                 for field, stage in (('listener_ready_ms', 'harness.pipe_listener_ready'),
+                                     ('sdk_import_ms', 'harness.pipe_sdk_import'),
+                                     ('child_spawn_ms', 'harness.pipe_child_spawn'),
+                                     ('pipe_wait_ms', 'harness.pipe_listener_wait'),
                                      ('sdk_handshake_ms', 'harness.pipe_sdk_handshake')):
                     elapsed = timing.get(field)
                     if type(elapsed) in (int, float) and 0 <= elapsed <= 3600000:

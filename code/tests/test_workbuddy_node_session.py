@@ -67,20 +67,22 @@ class WorkBuddyNodeSessionTests(unittest.TestCase):
         self.assertTrue(peer.ready)
         self.assertEqual(peer.restored_digest, account_identity_digest(identity()['account']))
 
-    def test_named_pipe_initialize_traces_only_two_validated_durations(self):
+    def test_named_pipe_initialize_traces_only_validated_durations(self):
         for trace_pipe, sdk_ms in ((False, 150.125), (True, 150.125), (True, True), (True, -1)):
             with self.subTest(trace_pipe=trace_pipe, sdk_ms=sdk_ms):
                 peer = WorkBuddyNodeSession(deadline=100, clock=lambda: 0,
                                             expected_account_digest='0' * 64, trace_pipe=trace_pipe)
                 stderr = StringIO()
                 result = dict(initialize(), _meta={'native-harness/named-pipe-timing': {
-                    'listener_ready_ms': 450, 'sdk_handshake_ms': sdk_ms, 'other': 'PRIVATE'}})
+                    'listener_ready_ms': 450, 'sdk_import_ms': 90, 'child_spawn_ms': 12.5,
+                    'pipe_wait_ms': 320, 'sdk_handshake_ms': sdk_ms, 'other': 'PRIVATE'}})
                 with patch('sys.stderr', stderr), trace_task('test-task', enabled=True):
                     messages = unpack(response(peer, unpack(peer.start())[0], result))
                 self.assertEqual([message['method'] for message in messages], ['initialized', 'product/read'])
                 rows = [json.loads(line) for line in stderr.getvalue().splitlines()]
                 spans = [(row['stage'], row['elapsed_ms']) for row in rows if row['stage'].startswith('harness.pipe_')]
-                expected = [('harness.pipe_listener_ready', 450)] if trace_pipe else []
+                expected = [('harness.pipe_listener_ready', 450), ('harness.pipe_sdk_import', 90),
+                            ('harness.pipe_child_spawn', 12.5), ('harness.pipe_listener_wait', 320)] if trace_pipe else []
                 if trace_pipe and sdk_ms == 150.125:
                     expected.append(('harness.pipe_sdk_handshake', 150.125))
                 self.assertEqual(spans, expected)

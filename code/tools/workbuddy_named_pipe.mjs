@@ -26,7 +26,7 @@ function rpcError(error) {
     message: 'WorkBuddy Client request failed' };
 }
 
-export async function relay({ createClient, endpoint, input, send, listenerReadyMs }) {
+export async function relay({ createClient, endpoint, input, send, startupTiming }) {
   const reader = createInterface({ input, crlfDelay: Infinity });
   const early = [];
   const peerRequests = new Map();
@@ -76,7 +76,7 @@ export async function relay({ createClient, endpoint, input, send, listenerReady
         for (const event of ['elicitation/create', 'session/request_permission']) {
           client.on(event, (request, context) => reverseRequest(event, request, context));
         }
-        const handshakeStart = listenerReadyMs === undefined ? undefined : performance.now();
+        const handshakeStart = startupTiming === undefined ? undefined : performance.now();
         await client.connect(endpoint);
         const sdkHandshakeMs = handshakeStart === undefined ? undefined : performance.now() - handshakeStart;
         void client.connection.closed.then(() => {
@@ -91,7 +91,7 @@ export async function relay({ createClient, endpoint, input, send, listenerReady
         const result = sdkHandshakeMs !== undefined && initialization && typeof initialization === 'object'
           && !Array.isArray(initialization) && canExtendMeta
           ? { ...initialization, _meta: { ...meta, 'native-harness/named-pipe-timing': {
-            listener_ready_ms: listenerReadyMs, sdk_handshake_ms: sdkHandshakeMs,
+            ...startupTiming, sdk_handshake_ms: sdkHandshakeMs,
           } } }
           : initialization;
         output({ id, result });
@@ -143,12 +143,34 @@ function isListening(pipe) {
   });
 }
 
+async function waitForListener(child, pipe, spawnReturned, timing) {
+  const deadline = spawnReturned + 30000;
+  while (!await isListening(pipe)) {
+    if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined || performance.now() >= deadline) {
+      throw new Error('WorkBuddy listener failed to start');
+    }
+    await delay(40);
+  }
+  if (timing) {
+    // performance.now() measures time since this local relay started.
+    const readyAt = performance.now();
+    timing.pipe_wait_ms = readyAt - spawnReturned;
+    timing.listener_ready_ms = readyAt;
+  }
+}
+
 async function main(launcher, args) {
   // SDK-side console diagnostics also use stderr. Only the JSON messages below
   // use this adapter-owned stdout. The vendor CLI lives in the child process.
   globalThis.console = new Console({ stdout: process.stderr, stderr: process.stderr });
+  const timing = process.env.NATIVE_HARNESS_PIPE_TIMING === '1' ? {} : undefined;
   const sdk = join(dirname(launcher), 'package', 'lib', 'client', 'public.js');
-  const { createClient } = await import(pathToFileURL(sdk));
+  const loadSdk = async () => {
+    const sdkStarted = performance.now();
+    const module = await import(pathToFileURL(sdk));
+    if (timing) timing.sdk_import_ms = performance.now() - sdkStarted;
+    return module;
+  };
   const name = 'native-harness-workbuddy-' + randomBytes(12).toString('hex');
   const pipe = '\\\\.\\pipe\\' + name;
   const url = 'ws+unix:////./pipe/' + name + ':/rpc';
@@ -159,25 +181,28 @@ async function main(launcher, args) {
   let child;
   let exit;
   try {
+    const spawnStarted = performance.now();
     child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--serve', launcher, ...args,
       '--listen', url, '--ws-auth', 'capability-token', '--ws-token-file', tokenPath],
     { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+    const spawnReturned = performance.now();
+    if (timing) timing.child_spawn_ms = spawnReturned - spawnStarted;
     child.stdin.on('error', () => {});
     exit = new Promise((resolve) => {
       child.once('exit', resolve);
       child.once('error', () => resolve(null));
     });
-    const deadline = Date.now() + 30000;
-    while (!await isListening(pipe)) {
-      if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined || Date.now() >= deadline) {
-        throw new Error('WorkBuddy listener failed to start');
-      }
-      await delay(40);
-    }
-    // The monotonic origin here is the local adapter's process start.
-    const listenerReadyMs = process.env.NATIVE_HARNESS_PIPE_TIMING === '1' ? performance.now() : undefined;
+    // Both only prepare this authorized attempt. Let the listener settle
+    // before closing the child if the SDK import fails during bootstrap.
+    const [listener, loaded] = await Promise.allSettled([
+      waitForListener(child, pipe, spawnReturned, timing),
+      loadSdk(),
+    ]);
+    if (listener.status === 'rejected') throw listener.reason;
+    if (loaded.status === 'rejected') throw loaded.reason;
+    const { createClient } = loaded.value;
     await relay({ createClient, endpoint: { url, headers: { Authorization: 'Bearer ' + token }, timeoutMs: 90000 },
-      input: process.stdin, listenerReadyMs, send: (message) => process.stdout.write(JSON.stringify(message) + '\n') });
+      input: process.stdin, startupTiming: timing, send: (message) => process.stdout.write(JSON.stringify(message) + '\n') });
   } finally {
     child?.stdin.end();
     const code = exit ? await exit : null;

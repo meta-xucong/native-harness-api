@@ -93,6 +93,8 @@ Client.cmd preflight --config C:\path\windows-node.json
 
 WorkBuddy Node 每次运行前串行检查固定资产，逐文件核对类型、链接和大小、计算 SHA256，并核对原有树摘要和入口文件固定值。Node 启动阶段提前加载本地 Python 执行模块。`harness.bootstrap_rpc` 分别计时 `initialize`、`product/read`、`account/read`、`auth/status`。Named Pipe 成功返回 `initialize` 时还记录 `harness.pipe_listener_ready`（relay 进程启动到探测到本机管道可连接）和 `harness.pipe_sdk_handshake`（官方 SDK 的 `client.connect` 调用耗时）。两项由 relay 的单调时钟计量。Python 从准备发出 `initialize` 请求开始计时，还包含调度、消息排队和回传。账号、Product 和会话检查仍基于本次任务所拥有的进程与连接。
 
+监听器就绪计时细分为 `harness.pipe_sdk_import`（relay 动态加载官方 SDK）、`harness.pipe_child_spawn`（创建 WorkBuddy 子进程的 `spawn()` 调用）和 `harness.pipe_listener_wait`（`spawn()` 返回后到首次探测到管道可连接）。等待阶段包含子进程加载厂商入口、初始化服务及管道探测间隔。SDK 加载与管道等待重叠，两段耗时有交集。认证、监听器、一次性令牌和 SDK 握手均随已获授权的任务创建。
+
 默认请求走专用 `/v1/native-harness/chat/completions`。生成器显式输出 `standard_api:false`、`standard_wait_seconds:180`。可由管理员对该专用允许列表 Key 显式开启 `standard_api:true`，使客户端使用 `base_url=https://你的Sub2API/v1` 的 `/v1/chat/completions` 和 `/v1/models`；这不是普通 provider 管理 UI，也不改变其他 Key 的路由。使用允许的 Sub2API API key，body 仅单条 user 文本、`stream:false`、`n:1`，model 为匹配的 `workbuddy-*` alias。为一次逻辑操作保存一个稳定 `Idempotency-Key` 和原始 body。
 
 Facade 的有限等待可能先返回 504。此时不能生成新 key、换模型或换 body；稍后仅重发**同 key、同 body**获取相同操作的状态/结果。相同请求不会换路由重跑。未知进程或 cleanup 情况需要保留 owner 进程与全部账本，不能删除 profile、清库或新建任务伪装重试。

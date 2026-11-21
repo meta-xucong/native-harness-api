@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -37,7 +37,8 @@ function fixture({ listenerReadyMs, meta, connectDelay = 0 } = {}) {
       async close() { throw Object.assign(new Error('private data'), { code: -32602 }); },
     },
   };
-  const done = relay({ createClient: () => client, endpoint: {}, input, listenerReadyMs,
+  const startupTiming = listenerReadyMs === undefined ? undefined : { listener_ready_ms: listenerReadyMs };
+  const done = relay({ createClient: () => client, endpoint: {}, input, startupTiming,
     send: (message) => output.push(message) });
   const send = (message) => input.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
   const receive = async (index) => {
@@ -97,9 +98,10 @@ test('traces listener readiness separately from SDK connect and preserves existi
   assert.deepEqual(response.result._meta, { fixture: true });
 });
 
-test('measures both phases through the Windows relay launch path', { skip: process.platform !== 'win32' }, async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'native-pipe-timing-'));
-  assert.equal(dirname(root), resolve(tmpdir()));
+async function windowsRelayFixture(t) {
+  const parent = await realpath(tmpdir());
+  const root = await mkdtemp(join(parent, 'native-pipe-timing-'));
+  assert.equal(dirname(await realpath(root)), parent);
   t.after(() => rm(root, { recursive: true, force: true }));
   const sdk = join(root, 'package', 'lib', 'client');
   await mkdir(sdk, { recursive: true });
@@ -107,6 +109,9 @@ test('measures both phases through the Windows relay launch path', { skip: proce
   await writeFile(join(sdk, 'public.js'), String.raw`
 import { createConnection } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
+
+await delay(90);
+if (process.env.WB_TEST_SDK_IMPORT_FAIL === '1') throw new Error('Synthetic SDK import failure');
 
 export function createClient() {
   const ended = Promise.withResolvers();
@@ -129,26 +134,44 @@ export function createClient() {
 `);
   const launcher = join(root, 'fixture.mjs');
   await writeFile(launcher, String.raw`
+import { writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const url = process.argv[process.argv.indexOf('--listen') + 1];
 const pipe = '\\\\.\\pipe\\' + url.split('/').at(-2).slice(0, -1);
 const server = createServer((socket) => socket.end());
-process.on('SIGINT', () => server.close());
+process.on('SIGINT', () => server.close(() => writeFileSync('server-closed', '1')));
 await delay(275);
 server.listen(pipe);
 `);
   const relayPath = fileURLToPath(new URL('../tools/workbuddy_named_pipe.mjs', import.meta.url));
-  const output = await new Promise((resolve, reject) => {
+  const startup = (env = {}) => new Promise((resolve, reject) => {
     const child = execFile(process.execPath, [relayPath, launcher],
-      { cwd: root, env: { ...process.env, NATIVE_HARNESS_PIPE_TIMING: '1' }, windowsHide: true, timeout: 20000 },
+      { cwd: root, env: { ...process.env, ...env, NATIVE_HARNESS_PIPE_TIMING: '1' }, windowsHide: true, timeout: 20000 },
       (error, stdout) => error ? reject(error) : resolve(stdout));
     child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize',
       params: { protocolVersion: 1, capabilities: {} } }) + '\n');
   });
+  return { root, startup };
+}
+
+test('measures startup phases through the Windows relay launch path', { skip: process.platform !== 'win32' }, async (t) => {
+  const { root, startup } = await windowsRelayFixture(t);
+  const output = await startup();
   const timing = JSON.parse(output).result._meta['native-harness/named-pipe-timing'];
   assert.ok(timing.listener_ready_ms >= 275);
+  assert.ok(timing.sdk_import_ms >= 80);
+  assert.ok(timing.child_spawn_ms >= 0);
+  assert.ok(timing.pipe_wait_ms >= 260);
   assert.ok(timing.sdk_handshake_ms >= 140);
   assert.equal((await readdir(root)).some((file) => file.endsWith('.token')), false);
+});
+
+test('closes the started Windows listener when SDK import rejects', { skip: process.platform !== 'win32' }, async (t) => {
+  const { root, startup } = await windowsRelayFixture(t);
+  await assert.rejects(startup({ WB_TEST_SDK_IMPORT_FAIL: '1' }), { code: 1 });
+  const files = await readdir(root);
+  assert.ok(files.includes('server-closed'));
+  assert.equal(files.some((file) => file.endsWith('.token')), false);
 });
