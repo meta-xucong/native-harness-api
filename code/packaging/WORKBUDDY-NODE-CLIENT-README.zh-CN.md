@@ -4,7 +4,7 @@
 
 新版 `workbuddy.public-node.v2` 使用腾讯签名 WorkBuddy 5.11.3 Windows 包中的 SaaS CLI Product，和同一发行物的 WorkBuddy Host 版本及 CLI 2.176.0 身份参数。模型选项由官方 Harness 的会话回读提供。原 `workbuddy.public-node.v1` 配方及其资产校验继续支持原配置与任务恢复。
 
-构建时将 TypeScript 声明及其映射集中到 `assets/harness.declarations.zip` 和 `assets/node.declarations.zip`。每次执行仍读取并核对全部成员哈希，用落盘文件和归档成员一起恢复原固定树摘要。运行文件、许可证、模型绑定和旧账本格式保持原样。新版客户端也支持完全展开的旧资产目录。
+构建时将 TypeScript 声明及其映射集中到 `assets/harness.declarations.zip` 和 `assets/node.declarations.zip`。有标准相邻映射注释的 JS 可将其 source map 内联到末尾注释，仍支持 Node 源码堆栈和 Inspector。每次执行从内联形式还原原始 JS 和 map 字节，逐项核对全部资产哈希及原固定树摘要。执行逻辑、许可证、模型绑定和旧账本格式保持原样。新版客户端继续支持完全展开及保留独立 map 的资产目录。
 
 在 Windows 上完整解压到新目录，先运行 `Client.cmd verify-assets`。双击 `Client.cmd`，输入本工具原 WorkBuddy profile 的完整路径，或执行：
 

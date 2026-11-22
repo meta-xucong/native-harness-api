@@ -1,8 +1,10 @@
 """Pinned public assets, data-only acquisition. No automatic entry point or hooks."""
+from base64 import b64decode, b64encode
+from binascii import Error as Base64Error
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import stat
 import tarfile
@@ -26,6 +28,10 @@ MAX_FILE = 200 * 1024 * 1024
 MAX_TOTAL = 600 * 1024 * 1024
 DECLARATION_TREES = ('harness', 'node')
 DECLARATION_SUFFIXES = ('.d.ts', '.d.cts', '.d.mts', '.d.ts.map', '.d.cts.map', '.d.mts.map')
+JS_SUFFIXES = ('.js', '.mjs', '.cjs')
+SOURCE_MAP_SUFFIXES = tuple(suffix + '.map' for suffix in JS_SUFFIXES)
+_MAP_DIRECTIVE = b'//# sourceMappingURL='
+_INLINE_MAP = b'\n// Native Harness inline source map\n' + _MAP_DIRECTIVE + b'data:application/json;base64,'
 
 class AssetError(RuntimeError):
     pass
@@ -154,6 +160,34 @@ def declaration_archive_name(tree):
     return tree + '.declarations.zip'
 
 
+def _external_map_footer(name):
+    return _MAP_DIRECTIVE + PurePosixPath(name).name.encode('utf-8') + b'.map'
+
+
+def inline_source_map(name, source, mapping):
+    """Replace only a trailing, adjacent-map directive the verifier can reconstruct."""
+    trimmed = source.rstrip(b'\r\n')
+    prefix, newline, last = trimmed.rpartition(b'\n')
+    if not mapping or not newline or last != _external_map_footer(name) or _INLINE_MAP in source:
+        return None
+    return prefix + _INLINE_MAP + b64encode(mapping) + source[len(trimmed):]
+
+
+def split_source_map(name, bundled):
+    """Recover both pinned asset payloads from a generated representation."""
+    trimmed = bundled.rstrip(b'\r\n')
+    prefix, marker, encoded = trimmed.rpartition(_INLINE_MAP)
+    if not marker:
+        return bundled, None
+    try:
+        mapping = b64decode(encoded, validate=True)
+    except Base64Error as error:
+        raise AssetError('INVALID_INLINE_SOURCE_MAP') from error
+    if not mapping or b64encode(mapping) != encoded:
+        raise AssetError('INVALID_INLINE_SOURCE_MAP')
+    return prefix + b'\n' + _external_map_footer(name) + bundled[len(trimmed):], mapping
+
+
 def declaration_records(stream):
     """Read and hash stored declaration members without extracting them."""
     try:
@@ -190,7 +224,7 @@ def tree_manifest(records):
     return {'sha256': digest, 'files': len(records), 'bytes': sum(record[1] for record in records)}
 
 
-def tree_digest(root, *, declarations=None):
+def tree_digest(root, *, declarations=None, inline_maps=False):
     directory(root)
     records, count, total = [], 0, 0
     for current, dirs, files in os.walk(root, followlinks=False):
@@ -203,9 +237,22 @@ def tree_digest(root, *, declarations=None):
             total += info.st_size
             if count > MAX_FILES or total > MAX_TOTAL:
                 raise AssetError('TREE_LIMIT')
-            records.append([path.relative_to(root).as_posix(), info.st_size, sha(path)])
-    if declarations is not None:
-        records.extend(declarations)
+            relative = path.relative_to(root).as_posix()
+            if inline_maps and path.suffix.lower() in JS_SUFFIXES:
+                if info.st_size > MAX_FILE:
+                    raise AssetError('SIZE_LIMIT')
+                with path.open('rb') as stream:
+                    data = stream.read(info.st_size + 1)
+                if len(data) != info.st_size:
+                    raise AssetError('MEMBER_SIZE_MISMATCH')
+                source, mapping = split_source_map(relative, data)
+                records.append([relative, len(source), hashlib.sha256(source).hexdigest()])
+                if mapping is not None:
+                    records.append([relative + '.map', len(mapping), hashlib.sha256(mapping).hexdigest()])
+            else:
+                records.append([relative, info.st_size, sha(path)])
+    if inline_maps or declarations is not None:
+        records.extend(declarations or ())
         validate_inventory([(name, size, False) for name, size, _ in records])
     return tree_manifest(records)
 

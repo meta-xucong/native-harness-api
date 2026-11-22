@@ -14,8 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from public_harness_runtime_assets import verify_runtime_assets, verify_node_runtime_assets
 from native_harness_api.workbuddy_node_assets import CLIENT_KIND as NODE_KIND, NODE_ASSETS, NODE_ENTRY, NODE_EXE
 from public_harness_catalog_assets import (
-    DECLARATION_TREES, MAX_FILE, NODE_TREE, OVERLAY_SHA, SFE_TREE, declaration_archive_name,
-    declaration_asset, declaration_records, regular, tree_manifest, validate_inventory,
+    DECLARATION_TREES, JS_SUFFIXES, MAX_FILE, NODE_TREE, OVERLAY_SHA, SFE_TREE, SOURCE_MAP_SUFFIXES,
+    declaration_archive_name, declaration_asset, declaration_records, inline_source_map, regular,
+    split_source_map, tree_manifest, validate_inventory,
 )
 from build import runtime_files, read_regular, digest
 from codex_assets import verify_assets as verify_codex_assets, TREE as CODEX_TREE
@@ -92,6 +93,23 @@ def package_declarations(assets, files, payloads):
         payloads[destination] = data.getvalue()
 
 
+def package_source_maps(files, payloads):
+    for tree in DECLARATION_TREES:
+        declarations = 'assets/' + declaration_archive_name(tree)
+        if declarations not in files and declarations not in payloads:
+            continue
+        prefix = 'assets/' + tree + '/'
+        maps = sorted(name for name in files if name.startswith(prefix) and name.endswith(SOURCE_MAP_SUFFIXES))
+        for map_name in maps:
+            source_name = map_name[:-4]
+            if source_name not in files:
+                continue
+            bundled = inline_source_map(source_name, read_regular(files[source_name]), read_regular(files[map_name]))
+            if bundled is not None:
+                payloads[source_name] = bundled
+                del files[source_name], files[map_name]
+
+
 def build_client(code, assets, runtime_zip, output, revision, *, harness='workbuddy'):
     code,assets,output = Path(code).resolve(),Path(assets),Path(output)
     if harness not in ('workbuddy', 'codex', 'workbuddy-node'): raise ValueError('Unknown harness')
@@ -114,6 +132,7 @@ def build_client(code, assets, runtime_zip, output, revision, *, harness='workbu
     if harness != 'codex': files['assets/product.json'] = assets/'product.json'
     if harness == 'workbuddy-node':
         package_declarations(assets, files, payloads)
+        package_source_maps(files, payloads)
     sizes = [(name,path.stat().st_size,False) for name,path in files.items()]
     sizes += [(name,len(data),False) for name,data in payloads.items()]
     client_inventory(sizes, harness)
@@ -181,6 +200,8 @@ def verify_client(path):
         actual={}
         archives = {'assets/' + declaration_archive_name(tree): tree for tree in DECLARATION_TREES}
         packed = {}
+        inline_maps = {}
+        inline_prefixes = tuple('assets/' + tree + '/' for name, tree in archives.items() if name in hashes)
         for name,expected in hashes.items():
             data=bundle.read(name)
             actual[name]=(len(data),digest(data))
@@ -189,12 +210,25 @@ def verify_client(path):
                 if len(data) > MAX_FILE:
                     raise ValueError('Declaration archive too large')
                 packed[archives[name]] = declaration_records(BytesIO(data))
+            if harness == 'workbuddy-node' and name.startswith(inline_prefixes) and name.lower().endswith(JS_SUFFIXES):
+                source, mapping = split_source_map(name, data)
+                if mapping is not None:
+                    inline_maps[name] = ((len(source), digest(source)), (len(mapping), digest(mapping)))
         trees = {'codex': (('', CODEX_TREE),), 'workbuddy': (('sfe', SFE_TREE), ('node', NODE_TREE))}
         pins = (tuple((name, NODE_ASSETS[name]) for name in DECLARATION_TREES)
                 if harness == 'workbuddy-node' else trees[harness])
         for folder,pin in pins:
             prefix='assets/'+(folder+'/' if folder else '')
-            records=[[name[len(prefix):],size,sha] for name,(size,sha) in actual.items() if name.startswith(prefix)]
+            records=[]
+            for name, (size, sha) in actual.items():
+                if not name.startswith(prefix):
+                    continue
+                relative = name[len(prefix):]
+                if name in inline_maps:
+                    source, mapping = inline_maps[name]
+                    records.extend([[relative, *source], [relative + '.map', *mapping]])
+                else:
+                    records.append([relative, size, sha])
             if folder in packed:
                 records.extend(packed[folder])
                 validate_inventory([(name, size, False) for name, size, _ in records])

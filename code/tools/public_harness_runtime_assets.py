@@ -61,7 +61,7 @@ def node_tree_digest(root, name):
         raise AssetError('ARCHIVE_SIZE')
     with archive.open('rb') as stream:
         declarations = declaration_records(stream)
-    return tree_digest(root / name, declarations=declarations)
+    return tree_digest(root / name, declarations=declarations, inline_maps=True)
 
 
 def verify_node_runtime_assets(assets_root, *, adapter_id=ADAPTER_ID):

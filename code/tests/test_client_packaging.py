@@ -9,7 +9,7 @@ from unittest.mock import patch
 import zipfile
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'packaging'))
 import build_client as b
-from public_harness_catalog_assets import AssetError, tree_digest,sha
+from public_harness_catalog_assets import AssetError, inline_source_map, split_source_map, tree_digest,sha
 import public_harness_runtime_assets as runtime_assets
 class ClientPackagingTests(unittest.TestCase):
  def setUp(self):
@@ -72,6 +72,10 @@ class WorkBuddyNodeDeclarationTests(unittest.TestCase):
         self.put('harness/lib/api.d.ts', b'declare const a: string')
         self.put('node/types/index.d.mts.map', b'map')
         self.put('harness/lib/api.js.map', b'runtime map stays')
+        self.source = b'exports.value = 1;\r\n//# sourceMappingURL=mapped.js.map\r\n'
+        self.mapping = b'{"version":3,"sources":["mapped.ts"],"names":[],"mappings":"AAAA"}'
+        self.put('harness/lib/mapped.js', self.source)
+        self.put('harness/lib/mapped.js.map', self.mapping)
         self.put('harness/lib/LICENSE', b'license stays')
         for rel, name in ((b.NODE_ENTRY, 'workbuddy-node-entry.mjs'),
                           ('harness/package.json', 'workbuddy-node-package.json'),
@@ -110,8 +114,16 @@ class WorkBuddyNodeDeclarationTests(unittest.TestCase):
             self.assertNotIn('assets/harness/lib/api.d.ts', bundle.namelist())
             self.assertIn('assets/harness/lib/api.js.map', bundle.namelist())
             self.assertIn('assets/harness/lib/LICENSE', bundle.namelist())
+            key = 'assets/harness/lib/mapped.js'
+            self.assertNotIn(key + '.map', bundle.namelist())
+            self.assertEqual(split_source_map(key, bundle.read(key)), (self.source, self.mapping))
             bundle.extractall(installed)
         runtime_assets.verify_node_runtime_assets(installed / 'assets')
+        extra_map = installed / 'assets/harness/lib/mapped.js.map'
+        extra_map.write_bytes(self.mapping)
+        with self.assertRaisesRegex(AssetError, 'DUPLICATE_MEMBER'):
+            runtime_assets.verify_node_runtime_assets(installed / 'assets')
+        extra_map.unlink()
         disk_copy = installed / 'assets/harness/lib/api.d.ts'
         disk_copy.write_bytes(b'declare const a: string')
         with self.assertRaisesRegex(AssetError, 'DUPLICATE_MEMBER'):
@@ -121,16 +133,9 @@ class WorkBuddyNodeDeclarationTests(unittest.TestCase):
         with self.assertRaisesRegex(AssetError, 'NODE_RUNTIME_TREE_MISMATCH'):
             runtime_assets.verify_node_runtime_assets(installed / 'assets')
 
-    def test_manually_rehashed_declaration_fails_original_tree_pin(self):
-        original = self.build('new.zip')
-        tampered = self.root / 'tampered.zip'
-        key = 'assets/harness.declarations.zip'
-        with zipfile.ZipFile(original) as source, zipfile.ZipFile(tampered, 'x') as output:
-            changed = BytesIO()
-            with zipfile.ZipFile(BytesIO(source.read(key))) as archive, zipfile.ZipFile(changed, 'w') as replacement:
-                replacement.writestr(archive.infolist()[0], b'modified declaration')
+    def replace_member(self, original, target, key, data):
+        with zipfile.ZipFile(original) as source, zipfile.ZipFile(target, 'x') as output:
             manifest = json.loads(source.read(b.MANIFEST))
-            data = changed.getvalue()
             manifest['files'][key] = hashlib.sha256(data).hexdigest()
             for member in source.infolist():
                 if member.filename == key:
@@ -139,5 +144,28 @@ class WorkBuddyNodeDeclarationTests(unittest.TestCase):
                     output.writestr(member, json.dumps(manifest))
                 else:
                     output.writestr(member, source.read(member))
+
+    def test_manually_rehashed_declaration_fails_original_tree_pin(self):
+        original = self.build('new.zip')
+        tampered = self.root / 'tampered.zip'
+        key = 'assets/harness.declarations.zip'
+        changed = BytesIO()
+        with zipfile.ZipFile(original) as source:
+            with zipfile.ZipFile(BytesIO(source.read(key))) as archive, zipfile.ZipFile(changed, 'w') as replacement:
+                replacement.writestr(archive.infolist()[0], b'modified declaration')
+        self.replace_member(original, tampered, key, changed.getvalue())
         with self.assertRaisesRegex(ValueError, 'Archive runtime tree mismatch'):
             b.verify_client(tampered)
+
+    def test_manually_rehashed_inline_members_fail_original_tree_pin(self):
+        original = self.build('new.zip')
+        key = 'assets/harness/lib/mapped.js'
+        for label, source, mapping in (
+            ('js', self.source.replace(b'1;', b'2;'), self.mapping),
+            ('map', self.source, self.mapping.replace(b'AAAA', b'AAAB')),
+        ):
+            with self.subTest(label=label):
+                tampered = self.root / ('tampered-' + label + '.zip')
+                self.replace_member(original, tampered, key, inline_source_map(key, source, mapping))
+                with self.assertRaisesRegex(ValueError, 'Archive runtime tree mismatch'):
+                    b.verify_client(tampered)
