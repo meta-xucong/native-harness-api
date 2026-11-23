@@ -201,17 +201,16 @@ class ResidentWorkBuddy:
 
     @contextmanager
     def prepare_task(self):
-        """Check the full request boundary while the offer still has no claim or grant."""
+        """Prepare an independent workspace before claiming the offer."""
         with timed_stage('workbuddy.task_preflight'):
             self.prepare()
-            self._verify_assets()
-            with timed_stage('workbuddy.profile_verify'):
-                self.profile.verify()
+            with timed_stage('workbuddy.profile_workspace'):
+                workspaces = self.profile.execution_workspace()
             with timed_stage('workbuddy.process_baseline'):
                 if (not self._session_stopped('preflight') or self.rotate
                         or self.center is not None and not self.center.healthy()):
                     raise RuntimeError('RESIDENT_WORKBUDDY_NOT_IDLE')
-            workspace = self.profile.root / 'workspace' / ('request-' + uuid4().hex)
+            workspace = workspaces / ('request-' + uuid4().hex)
             workspace.mkdir()
             self.task_workspace = workspace
         try:

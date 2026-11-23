@@ -438,6 +438,20 @@ class ProfileFixtureTests(unittest.TestCase):
         profile.finish_execution(cleanup_confirmed=True)
         self.assertEqual(profile.state, 'authenticated_confirmed')
 
+    def test_execution_workspace_checks_current_owner_without_profile_walk(self):
+        profile = self.confirmed_profile()
+        workspaces = profile.root / 'workspace'
+        with self.assertRaises(storage.ProfileError):
+            profile.execution_workspace()
+        profile.begin_execution()
+        with patch.object(profile, 'verify') as full_walk:
+            self.assertEqual(profile.execution_workspace(), workspaces)
+            full_walk.assert_not_called()
+        workspaces.rmdir()
+        workspaces.write_text('fixture is not a directory', encoding='ascii')
+        with self.assertRaises(storage.ProfileError):
+            profile.execution_workspace()
+
     def test_node_execution_rejects_descendant_acl_before_marker(self):
         profile = self.confirmed_profile()
         bad = profile.root / 'config' / 'untrusted.txt'

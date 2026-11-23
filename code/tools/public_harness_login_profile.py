@@ -591,6 +591,16 @@ class ManagedProfile:
         return self._build_environment(host_node, node_runtime=True)
 
     @_api
+    def execution_workspace(self):
+        """Return the workspace directory for this handle's running host."""
+        require(self._execution_owner and self.state == 'execution_started')
+        self._control()
+        workspace = self.root / 'workspace'
+        _info(workspace, True)
+        self._security.check(workspace, True)
+        return workspace
+
+    @_api
     def finish_execution(self, *, cleanup_confirmed):
         """Only this handle's execution may settle; does not settle the Bridge task."""
         require(type(cleanup_confirmed) is bool and self._execution_owner and self.state == 'execution_started')

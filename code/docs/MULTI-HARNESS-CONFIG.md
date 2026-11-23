@@ -45,7 +45,7 @@ Client.cmd models --profile C:\Profiles\实际profile --target-model 实际模�
 
 WorkBuddy Node 包可在 `models` 命令中加 `--named-pipe`，用固定版腾讯 Client 通过 Windows Named Pipe 查询并导出 `workbuddy.public-node.pipe.v1`。它生成独立的 binding，沿用同一个已确认 profile。已有 stdio target 和已受理任务继续使用原配方；迁移新准入时沿用原部署身份、data_dir 与 journal。`start --config` 继续只做既有恢复，显式 `node --config` 才能按原准入规则领取新任务。
 
-本机 WorkBuddy 常驻候选在 `windows-node.json` 显式设置 `"workbuddy_resident": true`。该开关仅用于 targets 全部为 Named Pipe 且共享完整 profile、账号及资产绑定的配置。Node 回读未决 journal 后准备官方空会话，确认 Windows Job 进程基线稳定再通告可接单。空会话没有提示词。逐单资产、profile 和 Job 检查在领取授权前完成，模型回读及终态继续按原协议验证。正常停止候选并确认原 profile 锁释放后，移除该字段即可用原 `data_dir` 切回逐单启动。[开发方案](../../blueprint/WORKBUDDY-RESIDENT-DEVELOPMENT.md) · [审计](../../blueprint/WORKBUDDY-RESIDENT-AUDIT.md)
+本机 WorkBuddy 常驻候选在 `windows-node.json` 显式设置 `"workbuddy_resident": true`。该开关仅用于 targets 全部为 Named Pipe 且共享完整 profile、账号及资产绑定的配置。Node 回读未决 journal 后校验完整资产、打开 profile 并准备官方空会话，确认 Windows Job 进程基线稳定再通告可接单。空会话没有提示词。每单领取授权前只核对 profile 锁、执行标记、工作根目录和 Job，模型回读及终态继续按原协议验证。安装文件更新请在宿主停止后进行，启动时重新校验。正常停止候选并确认原 profile 锁释放后，移除该字段即可用原 `data_dir` 切回逐单启动。[开发方案](../../blueprint/WORKBUDDY-RESIDENT-DEVELOPMENT.md) · [审计](../../blueprint/WORKBUDDY-RESIDENT-AUDIT.md)
 
 本机常驻可额外设置 `"workbuddy_resident_center": true`，让 Node 在接单前启动固定官方 Sandbox Center。监听器和 Center 分属两个 Windows Job。官方回读的账号必须匹配现有绑定，Center 取得规则和空会话验证成功后才通告可接单。中心中途退出时，Node 请求取消原轮次并保留未确认的任务。工具进程范围变化时仍可回收整个宿主。正常停止并完成两个 Job 的清理后，移除额外开关即可回到此前的常驻方式，同一 `data_dir` 继续恢复。
 

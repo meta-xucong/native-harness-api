@@ -33,6 +33,7 @@ class ResidentTests(unittest.TestCase):
         (self.root / 'workspace').mkdir()
         self.profile = Mock(root=self.root, state='authenticated_confirmed', expected_account_digest='a' * 64)
         self.profile.begin_node_execution.side_effect = self.begin_execution
+        self.profile.execution_workspace.return_value = self.root / 'workspace'
         target = SimpleNamespace(recipe={'profile_path': str(self.root), 'profile_id': self.root.name,
                                          'account_fingerprint': 'a' * 64}, binding=SimpleNamespace(native_model='fixture-a'))
         self.resident = ResidentWorkBuddy(target, cleanup_timeout=.04)
@@ -59,7 +60,7 @@ class ResidentTests(unittest.TestCase):
         return {'PATH': 'test'}
 
     def start(self):
-        with (patch.object(self.resident, '_verify_assets', return_value=self.assets),
+        with (patch.object(self.resident, '_verify_assets', return_value=self.assets) as verify,
               patch.object(self.resident, 'STARTUP_QUIET_SECONDS', 0),
               patch('native_harness_api.workbuddy_resident._tools',
                     return_value=(None, None, Mock(return_value=self.profile))),
@@ -68,6 +69,7 @@ class ResidentTests(unittest.TestCase):
               patch('native_harness_api.workbuddy_resident.WorkBuddyRecoverySession', return_value=self.probe),
               patch('native_harness_api.workbuddy_resident.WorkBuddyWarmupSession', return_value=self.warmup)):
             self.resident.prepare()
+        verify.assert_called_once_with()
         self.host.start.assert_called_once()
         self.assertIsNone(self.probe.run.call_args.kwargs['prompt'])
         self.assertIsNone(self.warmup.run.call_args.kwargs['prompt'])
@@ -79,7 +81,7 @@ class ResidentTests(unittest.TestCase):
               self.resident.prepare_task()):
             value = self.resident.invoke(execution_timeout=42, model_id=model,
                                          messages=[{'role': 'user', 'content': 'fixture'}])
-        verify.assert_called_once()
+        verify.assert_not_called()
         return value
 
     def test_two_independent_models_share_one_listener_and_profile_lock(self):
@@ -91,6 +93,8 @@ class ResidentTests(unittest.TestCase):
         calls = [call.kwargs for call in self.engine.run.call_args_list]
         self.assertEqual([call['model_id'] for call in calls], ['fixture-a', 'fixture-b'])
         self.assertNotEqual(calls[0]['workspace'], calls[1]['workspace'])
+        self.assertEqual(self.profile.execution_workspace.call_count, 2)
+        self.profile.verify.assert_not_called()
         self.profile.close.assert_not_called()
         token_file = self.resident.token_file
         self.assertTrue(self.resident.close())
