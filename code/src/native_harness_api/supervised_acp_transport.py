@@ -91,6 +91,12 @@ class SupervisedACPTransport:
                 facts['code'] = 'OBSERVATION_FAILED'
             return facts
 
+    def census(self):
+        with self._lock:
+            if not self._started or self._owner is None or self._sealed:
+                raise TransportError('TRANSPORT_CENSUS_UNAVAILABLE')
+            return self._owner.census()
+
     def close(self, timeout=5):
         if (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or
                 not math.isfinite(timeout) or not 0 <= timeout <= 300):

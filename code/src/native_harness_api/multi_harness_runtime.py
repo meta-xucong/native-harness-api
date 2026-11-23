@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .runtime import RuntimeConfig
 from .harness_registry import ExecutionTarget, parse_targets, WORKBUDDY_SFE
-from .workbuddy_node_assets import NODE_RELEASES
+from .workbuddy_node_assets import NODE_RELEASES, PIPE_ADAPTER_ID
 from .bridge_client import BridgeClient, NodeClient
 from .facade import Facade, Service
 from .node import Journal, NodePolicy, Runner
@@ -18,6 +18,8 @@ class MultiHarnessConfig(RuntimeConfig):
     execution_timeout: float = 120
     target_execution_timeouts: tuple[tuple[str, float], ...] = ()
     cleanup_timeout: float = 10
+    workbuddy_resident: bool = False
+    workbuddy_resident_center: bool = False
 
     @classmethod
     def from_value(cls, value):
@@ -53,6 +55,19 @@ class MultiHarnessConfig(RuntimeConfig):
 
     def validate(self):
         super().validate()
+        if type(self.workbuddy_resident) is not bool:
+            raise ValueError('workbuddy_resident must be boolean')
+        if (type(self.workbuddy_resident_center) is not bool
+                or self.workbuddy_resident_center and not self.workbuddy_resident):
+            raise ValueError('workbuddy_resident_center requires workbuddy_resident')
+        if self.workbuddy_resident:
+            def identity(target):
+                recipe = target.recipe
+                return (target.assets_root, recipe['profile_path'], recipe['profile_id'], recipe['account_fingerprint'])
+
+            if any(target.recipe['adapter_id'] != PIPE_ADAPTER_ID
+                   or identity(target) != identity(self.targets[0]) for target in self.targets):
+                raise ValueError('Resident WorkBuddy requires Named Pipe targets with one profile and asset binding')
         for value, maximum in ((self.execution_timeout, 3600), (self.cleanup_timeout, 300)):
             if type(value) not in (int, float) or not 0 < value <= maximum:
                 raise ValueError('Invalid bounded native timeout')
@@ -65,7 +80,7 @@ class MultiHarnessConfig(RuntimeConfig):
                 raise ValueError('Invalid per-target execution timeout')
             seen.add(alias)
 
-    def resolve(self, binding):
+    def resolve(self, binding, *, resident=None):
         target = next((t for t in self.targets if t.binding == binding), None)
         if target is None:
             raise ValueError('Frozen execution target is not configured')
@@ -75,6 +90,9 @@ class MultiHarnessConfig(RuntimeConfig):
         if adapter_id == WORKBUDDY_SFE or adapter_id in NODE_RELEASES:
             from .native_trial_runtime import NativeTrialConfig
             from .public_sfe_adapter import project_result, project_workbuddy_node_result
+            if resident is not None:
+                from .workbuddy_resident import project_resident_result
+                return partial(resident.invoke, execution_timeout=execution_timeout), project_resident_result
             profile = Path(recipe['profile_path'])
             native = NativeTrialConfig(
                 source=self.source, ledger_instance=self.ledger_instance,
@@ -114,6 +132,13 @@ class MultiHarnessConfig(RuntimeConfig):
                             self.configured_bindings, mode='harness_local_trial')
         evidence_root = self.data_dir / 'native-evidence'
         evidence_root.mkdir(exist_ok=True)
+        resident = None
+        if self.workbuddy_resident:
+            from .workbuddy_resident import ResidentWorkBuddy
+            target = next(target for target in self.targets if target.recipe['adapter_id'] == PIPE_ADAPTER_ID)
+            resident = ResidentWorkBuddy(target, self.cleanup_timeout,
+                                         borrow_center=self.workbuddy_resident_center)
         adapter = DurableNativeAdapter(evidence_root,
-            bindings=self.configured_bindings, resolve=self.resolve, event_horizon=self.execution_timeout)
-        return Runner(client, Journal(self.data_dir / 'journal'), adapter, policy=policy)
+            bindings=self.configured_bindings, resolve=partial(self.resolve, resident=resident),
+            event_horizon=self.execution_timeout)
+        return Runner(client, Journal(self.data_dir / 'journal'), adapter, policy=policy, resident=resident)

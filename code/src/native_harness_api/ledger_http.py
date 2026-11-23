@@ -1,9 +1,12 @@
 """The existing Native source and node routes served by the Native ledger."""
 import hmac
 import re
+from threading import Condition
+import time
 
+from .contracts import TASK_WAIT_MS
 from .errors import ChannelError
-from .http_server import bearer
+from .http_server import bearer, single_header
 from .ledger_events import MAX_EVENT_WIRE_BYTES
 
 ID = r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}'
@@ -22,6 +25,7 @@ class LedgerHTTP:
         self.store = store
         self.source_token = source_token
         self.node_token = node_token
+        self._task_ready = Condition()
 
     def accepts_query(self, method, path):
         return method == 'GET' and EVENTS.fullmatch(path) is not None
@@ -31,7 +35,7 @@ class LedgerHTTP:
         if path.startswith(NODE+'/'):
             if not hmac.compare_digest(token, self.node_token):
                 raise ChannelError('unauthorized', 401)
-            value = self._node(method, path[len(NODE):], payload)
+            value = self._node(method, path[len(NODE):], headers, payload)
         elif path.startswith(SOURCE+'/'):
             if not hmac.compare_digest(token, self.source_token):
                 raise ChannelError('unauthorized', 401)
@@ -58,22 +62,45 @@ class LedgerHTTP:
                 return store.get_task(scope, match[1])
         elif method == 'POST':
             if path == SOURCE+'/tasks':
-                return store.create_harness_task(scope, payload)
+                task = store.create_harness_task(scope, payload)
+                # Signal only after the transaction has committed, including
+                # when the source disconnects before reading its response.
+                with self._task_ready:
+                    self._task_ready.notify_all()
+                return task
         raise ChannelError('not_found', 404)
 
-    def _node(self, method, path, payload):
+    def _next_task(self, scope, node, executor, headers):
+        wait = single_header(headers, 'X-Native-Task-Wait-Ms', required=False)
+        store = self.store
+        if wait is None:
+            return store.next_task(scope, node, executor)
+        if wait != str(TASK_WAIT_MS):
+            raise ChannelError('invalid_task_wait', 400)
+        # Serialize the first read with the commit notification. next_task
+        # closes its SQLite transaction before this thread waits.
+        deadline = time.monotonic() + TASK_WAIT_MS / 1000
+        with self._task_ready:
+            while True:
+                offer = store.next_task(scope, node, executor)
+                remaining = deadline - time.monotonic()
+                if offer['task_id'] or remaining <= 0 or not self._task_ready.wait(remaining):
+                    return offer
+
+    def _node(self, method, path, headers, payload):
         store = self.store
         scope = store.scope
         node, executor = store.harness.node_id, store.harness.executor_instance
         if method == 'GET':
             if path == '/tasks/next':
-                return store.next_task(scope, node, executor)
+                return self._next_task(scope, node, executor, headers)
             match = re.fullmatch(rf'/tasks/({ID})', path)
             if match:
                 return store.get_task(scope, match[1])
         elif method == 'POST':
             if path == '/harness-heartbeat':
-                return store.report_harness_heartbeat(scope, node, executor, payload)
+                receipt = store.report_harness_heartbeat(scope, node, executor, payload)
+                return {**receipt, 'native_task_wait_ms': TASK_WAIT_MS}
             match = re.fullmatch(rf'/tasks/({ID})/([a-z-]+)', path)
             if match:
                 task, action = match.groups()

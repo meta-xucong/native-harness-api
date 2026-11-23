@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process';
 import { Console } from 'node:console';
 import { randomBytes } from 'node:crypto';
-import { rm, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -211,10 +211,67 @@ async function main(launcher, args) {
   }
 }
 
+async function connectResident(launcher) {
+  globalThis.console = new Console({ stdout: process.stderr, stderr: process.stderr });
+  const { NATIVE_HARNESS_RESIDENT_PIPE: name, NATIVE_HARNESS_RESIDENT_TOKEN_FILE: tokenFile } = process.env;
+  if (!/^native-harness-workbuddy-[0-9a-f]{24}$/.test(name ?? '') || !tokenFile) {
+    throw new Error('Invalid resident listener');
+  }
+  const token = await readFile(tokenFile, 'ascii');
+  if (!/^[0-9a-f]{64}$/.test(token)) throw new Error('Invalid resident listener token');
+  const pipe = '\\\\.\\pipe\\' + name;
+  const sdk = join(dirname(launcher), 'package', 'lib', 'client', 'public.js');
+  const { createClient } = await import(pathToFileURL(sdk));
+  const deadline = performance.now() + 30000;
+  while (!await isListening(pipe)) {
+    if (performance.now() >= deadline) throw new Error('Resident listener failed to start');
+    await delay(40);
+  }
+  await relay({ createClient, endpoint: { url: 'ws+unix:////./pipe/' + name + ':/rpc',
+    headers: { Authorization: 'Bearer ' + token }, timeoutMs: 90000 },
+  input: process.stdin, send: (message) => process.stdout.write(JSON.stringify(message) + '\n') });
+}
+
+async function superviseSandboxCenter(launcher) {
+  globalThis.console = new Console({ stdout: process.stderr, stderr: process.stderr });
+  const appHome = process.env.CODEBUDDY_CONFIG_DIR;
+  if (!appHome) throw new Error('Managed profile required');
+  const modulePath = join(dirname(launcher), 'package', 'lib', 'runtime', 'sandbox-center.js');
+  const { HarnessSandboxCenter } = await import(pathToFileURL(modulePath));
+  const center = new HarnessSandboxCenter(appHome, 'managed');
+  const reader = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const input = reader[Symbol.asyncIterator]();
+  try {
+    process.stdout.write(center.address + '\n');
+    const account = await input.next();
+    if (account.done) return;
+    const uid = JSON.parse(account.value);
+    if (typeof uid !== 'string' || !uid.trim() || uid.length > 8192) throw new Error('Invalid account');
+    await center.prepare(uid, AbortSignal.timeout(15000));
+    const child = center.child;
+    if (!child || !Number.isSafeInteger(child.pid) || child.exitCode !== null || child.signalCode !== null) {
+      throw new Error('Sandbox Center unavailable');
+    }
+    const exited = new Promise((done) => child.once('exit', () => done(false)));
+    process.stdout.write(String(child.pid) + '\n');
+    const orderly = await Promise.race([input.next().then((line) => line.done), exited]);
+    if (!orderly) {
+      process.stdout.write('lost\n');
+      throw new Error('Sandbox Center stopped');
+    }
+  } finally {
+    reader.close();
+    process.stdin.pause();
+    await center.close();
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()) {
   const [first, ...rest] = process.argv.slice(2);
   try {
     if (first === '--serve') await serve(rest[0], rest.slice(1));
+    else if (first === '--connect-resident') await connectResident(rest[0]);
+    else if (first === '--sandbox-center') await superviseSandboxCenter(rest[0]);
     else await main(first, rest);
   } catch {
     process.stderr.write('WorkBuddy Named Pipe connection stopped.\n');

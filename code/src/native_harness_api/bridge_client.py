@@ -10,7 +10,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from .contracts import CONTRACT, MAX_RESULT_WIRE_BYTES, NodeOffer, canonical, identifier, parse_json
+from .contracts import CONTRACT, MAX_RESULT_WIRE_BYTES, TASK_WAIT_MS, NodeOffer, canonical, identifier, parse_json
 from .errors import ChannelError
 
 
@@ -159,6 +159,7 @@ class BridgeClient:
 class NodeClient:
     def __init__(self, base_url, token, **transport_options):
         self.http = HTTPTransport(base_url, token, **transport_options)
+        self.task_wait_supported = False
 
     def heartbeat(self, state, binding_digests):
         result = self.http.request("POST", "/bridge/node/v1/harness-heartbeat",
@@ -167,10 +168,17 @@ class NodeClient:
                 or result.get("harness_contract") != CONTRACT
                 or result.get("native_event_upload_versions") != [1, 2]):
             raise ChannelError("BRIDGE_HARNESS_EVENT_V2_REQUIRED", 503, accepted=False)
+        self.task_wait_supported = (result.get("native_task_wait_ms") == TASK_WAIT_MS
+                                    and self.http.timeout > TASK_WAIT_MS / 1000)
         return result
 
-    def next_task(self):
-        value = self.http.request("GET", "/bridge/node/v1/tasks/next")
+    def next_task(self, *, wait=False):
+        path = "/bridge/node/v1/tasks/next"
+        if wait and self.task_wait_supported:
+            headers = {"X-Native-Task-Wait-Ms": str(TASK_WAIT_MS)}
+            value = self.http.request("GET", path, extra_headers=headers)
+        else:
+            value = self.http.request("GET", path)
         if not isinstance(value, dict) or set(value) != {"task_id"}:
             raise ChannelError("BRIDGE_INVALID_OFFER")
         task_id = value["task_id"]

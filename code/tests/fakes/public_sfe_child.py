@@ -8,7 +8,7 @@ import time
 
 MODE = os.environ.get('SFE_FIXTURE_MODE', 'success')
 CURRENT = 'synthetic-a'
-SESSION = 'synthetic-root'
+SESSION = os.environ.get('SFE_FIXTURE_SESSION_ID', 'synthetic-root')
 META = {'codebuddy.ai/requestId': 'synthetic-run'}
 FRAME_ERRORS = {
     'node_invalid_utf8': b'PRIVATE\xff',

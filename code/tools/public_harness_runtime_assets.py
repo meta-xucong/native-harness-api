@@ -7,7 +7,7 @@ import ctypes
 import os
 from pathlib import Path
 from public_harness_catalog_assets import (
-    AssetError, DECLARATION_TREES, MAX_FILE, declaration_archive_name, declaration_records,
+    AssetError, DECLARATION_TREES, MAX_FILE, declaration_archive_name,
     directory, regular, sha, tree_digest, SFE_TREE, NODE_TREE, EXE_SHA, NODE_EXE_SHA, OVERLAY_SHA,
 )
 from native_harness_api.workbuddy_node_assets import ADAPTER_ID, NODE_EXE, NODE_ENTRY, NODE_RELEASES, PIPE_ADAPTER_ID
@@ -61,8 +61,7 @@ def node_tree_digest(root, name, *, file_pins=None):
     if info.st_size > MAX_FILE:
         raise AssetError('ARCHIVE_SIZE')
     with archive.open('rb') as stream:
-        declarations = declaration_records(stream)
-    return tree_digest(root / name, declarations=declarations, inline_maps=True, file_pins=file_pins)
+        return tree_digest(root / name, declaration_stream=stream, file_pins=file_pins)
 
 
 def verify_node_runtime_assets(assets_root, *, adapter_id=ADAPTER_ID, verify_tools=False):

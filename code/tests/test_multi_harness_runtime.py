@@ -90,6 +90,28 @@ class MultiRuntimeTests(unittest.TestCase):
             v=dict(self.value);v[key]=value
             with self.subTest(key=key),self.assertRaises(ValueError):MultiHarnessConfig.from_value(v)
 
+    def test_resident_only_groups_compatible_named_pipe_targets(self):
+        from native_harness_api.workbuddy_node_assets import PIPE_ADAPTER_ID
+        first, second = target(PIPE_ADAPTER_ID), target(PIPE_ADAPTER_ID, 'workbuddy-other')
+        config = MultiHarnessConfig.from_value(dict(self.value, targets=[first, second], workbuddy_resident=True))
+        self.assertFalse(config.workbuddy_resident_center)
+        enabled = MultiHarnessConfig.from_value(dict(self.value, targets=[first, second], workbuddy_resident=True,
+                                                     workbuddy_resident_center=True))
+        self.assertTrue(enabled.workbuddy_resident_center)
+        for resident, center in ((False, True), (True, "true")):
+            with self.assertRaisesRegex(ValueError, 'workbuddy_resident_center'):
+                MultiHarnessConfig.from_value(dict(self.value, targets=[first], workbuddy_resident=resident,
+                                                   workbuddy_resident_center=center))
+        resident = unittest.mock.Mock()
+        for binding in config.configured_bindings:
+            invoke, _ = config.resolve(binding, resident=resident)
+            self.assertIs(invoke.func, resident.invoke)
+        for targets, enabled in (([first, dict(second, assets_root=r'C:\Native\other')], True),
+                                 ([target()], True), ([first, target('codex.app-server.v1', 'codex-test')], True),
+                                 ([first], 'true')):
+            with self.subTest(enabled=enabled), self.assertRaises(ValueError):
+                MultiHarnessConfig.from_value(dict(self.value, targets=targets, workbuddy_resident=enabled))
+
     def test_per_target_execution_timeout_does_not_extend_codex(self):
         config=MultiHarnessConfig.from_value(dict(self.value,target_execution_timeouts={'workbuddy-test':2400}))
         workbuddy,_=config.resolve(config.configured_bindings[0])

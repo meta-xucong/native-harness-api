@@ -5,10 +5,11 @@ The POSIX fake does not establish Windows ACL behavior or real auth protection.
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import public_harness_login_profile as storage
@@ -426,13 +427,101 @@ class ProfileFixtureTests(unittest.TestCase):
                              'execution_started')
             return environment
         with patch.object(profile, 'verify', wraps=profile.verify) as verify, \
+             patch.object(profile, '_control', wraps=profile._control) as control, \
              patch.object(profile, '_build_environment', side_effect=build) as build_environment:
             self.assertEqual(profile.begin_node_execution(host), environment)
-            self.assertEqual(verify.call_count, 2)
+            verify.assert_called_once_with()
+            self.assertEqual(control.call_count, 2)  # In the full walk, then after replacing the marker.
             with self.assertRaises(storage.ProfileError):
                 profile.begin_node_execution(host)
             build_environment.assert_called_once_with(host, node_runtime=True)
         profile.finish_execution(cleanup_confirmed=True)
+        self.assertEqual(profile.state, 'authenticated_confirmed')
+
+    def test_node_execution_rejects_descendant_acl_before_marker(self):
+        profile = self.confirmed_profile()
+        bad = profile.root / 'config' / 'untrusted.txt'
+        bad.write_bytes(b'fixture')
+        original = profile._security.check
+
+        def check(path, directory, protected=False):
+            if path == bad:
+                raise storage.ProfileError()
+            original(path, directory, protected)
+
+        before_mark = Mock()
+        with patch.object(profile._security, 'check', side_effect=check), \
+             patch.object(storage, '_write_new') as write, self.assertRaises(storage.ProfileError):
+            profile.begin_node_execution(self.parent / 'node.exe', before_mark=before_mark)
+        write.assert_not_called()
+        before_mark.assert_not_called()
+        self.assertEqual(profile.state, 'authenticated_confirmed')
+
+    def test_node_marker_readback_rejects_invalid_root_lock_or_manifest(self):
+        original_replace = os.replace
+        for name in ('root', storage.LOCK, storage.MANIFEST):
+            with self.subTest(name=name):
+                profile = self.confirmed_profile()
+                denied = profile.root if name == 'root' else profile.root / name
+                check = profile._security.check
+                replaced = False
+
+                def replace(source, destination):
+                    nonlocal replaced
+                    original_replace(source, destination)
+                    replaced = True
+
+                def check_acl(path, directory, protected=False):
+                    if replaced and path == denied:
+                        raise storage.ProfileError()
+                    check(path, directory, protected)
+
+                with patch.object(storage.os, 'replace', side_effect=replace), \
+                     patch.object(profile._security, 'check', side_effect=check_acl), \
+                     patch.object(profile, '_build_environment') as build, self.assertRaises(storage.ProfileError):
+                    profile.begin_node_execution(self.parent / 'node.exe')
+                build.assert_not_called()
+                self.assertTrue(replaced)
+                self.assertFalse(profile._execution_owner)
+
+    def test_node_marker_failure_after_replace_cannot_reopen_for_new_execution(self):
+        profile = self.confirmed_profile()
+        host = self.parent / 'node.exe'
+        replace = os.replace
+
+        def lost_reply(source, destination):
+            replace(source, destination)
+            raise OSError('marker committed but reply lost')
+
+        before_mark = Mock()
+        with patch.object(storage.os, 'replace', side_effect=lost_reply), \
+             patch.object(profile, '_build_environment') as build, self.assertRaises(storage.ProfileError):
+            profile.begin_node_execution(host, before_mark=before_mark)
+        before_mark.assert_called_once_with()
+        build.assert_not_called()
+        profile.close()
+        with storage.open_profile(profile.root) as retained:
+            self.assertEqual(retained.state, 'execution_started')
+            with self.assertRaises(storage.ProfileError):
+                retained.begin_node_execution(host)
+
+    def test_node_started_callback_runs_after_verification_before_write(self):
+        profile = self.confirmed_profile()
+        host = self.parent / 'node.exe'
+        with patch.object(profile, 'verify', side_effect=storage.ProfileError()), \
+             patch.object(storage, '_write_new') as write, patch.object(profile, '_build_environment') as build:
+            before_mark = Mock()
+            with self.assertRaises(storage.ProfileError):
+                profile.begin_node_execution(host, before_mark=before_mark)
+            before_mark.assert_not_called()
+            write.assert_not_called()
+            build.assert_not_called()
+        with patch.object(storage, '_write_new', side_effect=OSError('fixture write failure')) as write:
+            before_mark = Mock(side_effect=lambda: write.assert_not_called())
+            with self.assertRaises(storage.ProfileError):
+                profile.begin_node_execution(host, before_mark=before_mark)
+            before_mark.assert_called_once_with()
+            self.assertEqual(write.call_count, 1)
         self.assertEqual(profile.state, 'authenticated_confirmed')
 
     def test_terminal_profiles_cannot_build_environment(self):
@@ -533,6 +622,23 @@ class ProfileFixtureTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == 'nt', 'Actual Windows ACL and byte lock')
 class ActualWindowsProfileTests(unittest.TestCase):
+    def test_actual_acl_violation_blocks_node_before_execution_marker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary).resolve()
+            with storage.create_profile(parent) as profile:
+                profile.record('login_started')
+                profile.record('authenticated_confirmed', 'c' * 64)
+                fixture = profile.root / 'config' / 'acl-fixture.txt'
+                fixture.write_bytes(b'synthetic fixture')
+                icacls = Path(os.environ['SystemRoot']) / 'System32' / 'icacls.exe'
+                subprocess.run([str(icacls), str(fixture), '/grant', '*S-1-1-0:(R)'],
+                               capture_output=True, check=True, timeout=10)
+                before_mark = Mock()
+                with self.assertRaises(storage.ProfileError):
+                    profile.begin_node_execution(parent / 'node.exe', before_mark=before_mark)
+                before_mark.assert_not_called()
+                self.assertEqual(profile.state, 'authenticated_confirmed')
+
     def test_session_history_long_path_keeps_original_acl_checks(self):
         with tempfile.TemporaryDirectory() as temporary:
             with storage.create_profile(Path(temporary).resolve()) as profile:

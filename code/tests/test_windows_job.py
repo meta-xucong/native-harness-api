@@ -362,6 +362,16 @@ class WindowsJobTests(unittest.TestCase):
         self.assertTrue(owner.terminate(5)['owned_job_empty'])
         self.assertTrue(owner.host_exited())
         self.assertEqual(owner.close(),{'owned_job_empty':True})
+
+    def test_census_tracks_lifetime_and_live_processes_independently(self):
+        owner = self.spawn()
+        self.wait_file('parent.ready')
+        live, total = owner.census()
+        self.assertEqual(len(live), 3)
+        self.assertIn(owner.pid, {pid for pid, _ in live})
+        self.assertEqual(total, 3)
+        self.assertTrue(owner.terminate(5)['owned_job_empty'])
+        self.assertEqual(owner.census(), (frozenset(), total))
     def test_parent_exit_does_not_mean_job_empty(self):
         owner=self.spawn('orphan_parent');self.wait_file('orphan_parent.ready')
         self.await_host_exit(owner)
@@ -562,7 +572,9 @@ class WindowsJobTests(unittest.TestCase):
         for _ in range(10):
             owner=self.spawn('marker');self.assertTrue(owner.wait_empty(5)['owned_job_empty']);owner.close()
         # Closed wrappers retain their synchronization objects until discarded.
-        self.owners.clear();gc.collect()
+        self.owners.clear()
+        del owner
+        gc.collect()
         after=DWORD();self.assertTrue(count(current(),ctypes.byref(after)))
         self.assertLessEqual(after.value,before.value+2)
 

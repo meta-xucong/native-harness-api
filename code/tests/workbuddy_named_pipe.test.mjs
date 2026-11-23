@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -119,7 +120,10 @@ export function createClient() {
     on() {},
     connection: { closed: ended.promise },
     initialization: { protocolVersion: 1, serverInfo: { name: 'sdk-fixture' } },
-    async connect({ url }) {
+    async connect({ url, headers }) {
+      if (process.env.WB_TEST_RESIDENT_TOKEN && headers.Authorization !== 'Bearer ' + process.env.WB_TEST_RESIDENT_TOKEN) {
+        throw new Error('Incorrect synthetic listener token');
+      }
       const pipe = '\\\\.\\pipe\\' + url.split('/').at(-2).slice(0, -1);
       await new Promise((resolve, reject) => {
         const socket = createConnection(pipe);
@@ -153,7 +157,7 @@ server.listen(pipe);
     child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize',
       params: { protocolVersion: 1, capabilities: {} } }) + '\n');
   });
-  return { root, startup };
+  return { root, startup, launcher, relayPath };
 }
 
 test('measures startup phases through the Windows relay launch path', { skip: process.platform !== 'win32' }, async (t) => {
@@ -175,3 +179,34 @@ test('closes the started Windows listener when SDK import rejects', { skip: proc
   assert.ok(files.includes('server-closed'));
   assert.equal(files.some((file) => file.endsWith('.token')), false);
 });
+
+test('two relay connections leave the same Windows listener alive until its owner closes',
+  { skip: process.platform !== 'win32' }, async (t) => {
+    const { root, launcher, relayPath } = await windowsRelayFixture(t);
+    const name = 'native-harness-workbuddy-' + randomBytes(12).toString('hex');
+    const token = randomBytes(32).toString('hex');
+    const file = join(root, 'fixture.token');
+    await writeFile(file, token);
+    const listener = execFile(process.execPath, [relayPath, '--serve', launcher,
+      '--listen', 'ws+unix:////./pipe/' + name + ':/rpc'], { cwd: root, windowsHide: true, timeout: 20000 });
+    const exited = new Promise((done) => listener.once('exit', done));
+    const connect = () => new Promise((resolve, reject) => {
+      const child = execFile(process.execPath, [relayPath, '--connect-resident', launcher],
+        { cwd: root, windowsHide: true, timeout: 8000, env: { ...process.env,
+          NATIVE_HARNESS_RESIDENT_PIPE: name, NATIVE_HARNESS_RESIDENT_TOKEN_FILE: file, WB_TEST_RESIDENT_TOKEN: token } },
+        (error, stdout) => error ? reject(error) : resolve(JSON.parse(stdout)));
+      child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize',
+        params: { protocolVersion: 1, capabilities: {} } }) + '\n');
+    });
+    try {
+      for (let index = 0; index < 2; index += 1) {
+        assert.equal((await connect()).result.serverInfo.name, 'sdk-fixture');
+        assert.equal(listener.exitCode, null);
+        assert.equal((await readdir(root)).includes('server-closed'), false);
+      }
+    } finally {
+      listener.stdin.end();
+      assert.equal(await exited, 0);
+    }
+    assert.ok((await readdir(root)).includes('server-closed'));
+  });

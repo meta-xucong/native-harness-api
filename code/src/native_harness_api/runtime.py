@@ -16,7 +16,7 @@ import time
 
 from .adapters import FakeHarness
 from .bridge_client import BridgeClient, NodeClient, origin
-from .contracts import Binding, canonical, digest, identifier, parse_json
+from .contracts import Binding, TASK_WAIT_MS, canonical, identifier, parse_json
 from .facade import Facade, Service
 from .http_server import make_server
 from .node import Journal, NodePolicy, Runner
@@ -122,23 +122,9 @@ class RuntimeConfig:
                       FakeHarness(self.data_dir / "synthetic-native", mode=self.fake_mode), policy=policy)
 
 
-def node_tick(runner):
-    """Recover old evidence before current capability/new-admission checks.
-
-    A removed model binding, stale readiness or failed heartbeat cannot block
-    receipt recovery. The recovery-only pass holds the same journal lock and
-    never polls/claims/starts new work. Heartbeat is not a start or release grant.
-    """
-    status = runner.run_once(allow_new=False)
-    if status.get("outcome") != "idle":
-        try:
-            # No new capability is offered while handling unresolved evidence.
-            runner.client.heartbeat("attention", [])
-        except Exception:
-            pass  # Readiness is advisory, not permission to discard recovery.
-        return status
-    runner.client.heartbeat("available", [digest(b.wire()) for b in runner.policy.bindings])
-    return runner.run_once()
+def node_tick(runner, *, wait_for_task=False):
+    """Recover, announce readiness and poll under one journal lock."""
+    return runner.run_once(report_readiness=True, wait_for_task=wait_for_task)
 
 
 def main(argv=None):
@@ -149,6 +135,8 @@ def main(argv=None):
     parser.add_argument("--recover-only", action="store_true", help="One journal recovery pass, without polling for new work")
     parser.add_argument("--trace-timing", action="store_true", help="Write local stage timings for new node tasks to stderr")
     args = parser.parse_args(argv)
+    runner = None
+    failed = False
     try:
         config = RuntimeConfig.load(args.config)
         if args.role == "facade":
@@ -169,21 +157,34 @@ def main(argv=None):
                 print(canonical({k: status[k] for k in ("outcome", "liveness", "code") if k in status}))
                 return 0
             while True:
-                status = node_tick(runner)
+                started = time.monotonic()
+                status = node_tick(runner, wait_for_task=not args.once)
                 if args.once:
                     print(canonical({k: status[k] for k in ("outcome", "liveness", "code") if k in status}))
                     break
-                time.sleep(config.poll_seconds)
+                # An intermediate service can strip the wait header. Keep
+                # the configured delay if an advertised wait returned early.
+                already_waited = (status.get('outcome') == 'idle'
+                                  and getattr(runner.client, 'task_wait_supported', False) is True
+                                  and time.monotonic() - started >= min(config.poll_seconds, TASK_WAIT_MS / 1000))
+                if not already_waited:
+                    time.sleep(config.poll_seconds)
     except KeyboardInterrupt:
-        return 0  # Stopping the observer does not cancel or release native work.
+        pass  # Stopping the observer does not cancel or release native work.
     except Exception:
         print("Native integration runtime stopped; check configuration and recover the same journal. No retry or fallback was started.", file=sys.stderr)
-        return 1
+        failed = True
     finally:
+        if runner is not None and getattr(runner, 'resident', None) is not None:
+            try:
+                runner.close()
+            except RuntimeError:
+                print('WorkBuddy resident cleanup is unconfirmed. Check the original profile and journal.', file=sys.stderr)
+                failed = True
         native = sys.modules.get('native_harness_api.native_trial_runtime')
         if native is not None:
             native.hold_retained()
-    return 0
+    return int(failed)
 
 
 if __name__ == "__main__":

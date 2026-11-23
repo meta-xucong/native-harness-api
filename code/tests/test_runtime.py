@@ -1,13 +1,16 @@
 """Configuration/startup checks do not contact a provider or a real Bridge."""
+from contextlib import contextmanager
 from dataclasses import replace
 import json
 from pathlib import Path
 from email.message import Message
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
-from native_harness_api.contracts import Binding
-from native_harness_api.runtime import RuntimeConfig, node_tick
+from native_harness_api.contracts import Binding, digest
+from native_harness_api.node import NodePolicy, Runner
+from native_harness_api.runtime import RuntimeConfig, main, node_tick
 from native_harness_api.errors import ChannelError
 
 
@@ -72,37 +75,71 @@ class RuntimeTests(unittest.TestCase):
                 facade.handle("POST", "/v1/chat/completions", headers, {})
             self.assertEqual(caught.exception.code, "FROZEN_ROUTE_MISMATCH")
 
+    def runner(self, records):
+        @contextmanager
+        def locked():
+            yield
+
+        journal = Mock()
+        journal.locked.side_effect = locked
+        journal.records.return_value = records
+        client = Mock()
+        client.next_task.return_value = None
+        policy = NodePolicy(self.config.source, self.config.ledger_instance,
+                            frozenset({self.config.owner}), (self.config.binding,))
+        return Runner(client, journal, None, policy=policy)
+
+    def test_tick_reads_journal_once_before_ready_and_poll(self):
+        runner = self.runner([])
+        order = []
+        runner.journal.records.side_effect = lambda: order.append("recover") or []
+        runner.client.heartbeat.side_effect = lambda *_: order.append("ready")
+        runner.client.next_task.side_effect = lambda: order.append("poll")
+        self.assertEqual(node_tick(runner), {"outcome": "idle"})
+        self.assertEqual(order, ["recover", "ready", "poll"])
+        runner.journal.locked.assert_called_once_with()
+        runner.client.heartbeat.assert_called_once_with("available", [digest(self.config.binding.wire())])
+
+    def test_continuous_tick_only_waits_when_server_offers_support(self):
+        for supports in (False, True):
+            with self.subTest(supports=supports):
+                runner = self.runner([])
+                runner.client.task_wait_supported = supports
+                self.assertEqual(node_tick(runner, wait_for_task=True), {"outcome": "idle"})
+                expected = {"wait": True} if supports else {}
+                runner.client.next_task.assert_called_once_with(**expected)
+
+    def test_advertised_wait_returning_early_keeps_configured_delay(self):
+        runner = self.runner([])
+        runner.client.task_wait_supported = True
+        config = Mock(poll_seconds=.25)
+        config.runner.return_value = runner
+        idle = {"outcome": "idle"}
+        with patch.object(RuntimeConfig, "load", return_value=config), \
+             patch("native_harness_api.runtime.node_tick", side_effect=[idle, idle, KeyboardInterrupt]), \
+             patch("native_harness_api.runtime.time.monotonic", side_effect=[0, .01, .26, 2.27, 2.27]), \
+             patch("native_harness_api.runtime.time.sleep") as sleep:
+            self.assertEqual(main(["node", "--config", "fixture.json"]), 0)
+        sleep.assert_called_once_with(.25)
+
     def test_heartbeat_does_not_clear_uncertain_journal(self):
-        class Journal:
-            def records(self):
-                return [{"acknowledged": True, "liveness": "unknown"}]
-        class Client:
-            sent = None
-            def heartbeat(self, state, bindings):
-                self.sent = (state, bindings)
-        class Policy:
-            bindings = (self.config.binding,)
-        class Runner:
-            journal, client, policy = Journal(), Client(), Policy()
-            def run_once(self, *, allow_new=True):
-                if allow_new:
-                    raise AssertionError("Quarantined recovery must not poll new work")
-                return {"code": "SLOT_QUARANTINED"}
-        runner = Runner()
-        self.assertEqual(node_tick(runner), {"code": "SLOT_QUARANTINED"})
-        self.assertEqual(runner.client.sent[0], "attention")
+        record = {"task": {"ledger_instance": self.config.ledger_instance, "identity": {"source": self.config.source}},
+                  "result": {"evidence": "fixture"}, "acknowledged": True, "outcome": "succeeded", "liveness": "unknown"}
+        runner = self.runner([record])
+        self.assertEqual(node_tick(runner)["code"], "SLOT_QUARANTINED")
+        runner.client.heartbeat.assert_called_once_with("attention", [])
+        runner.client.next_task.assert_not_called()
 
     def test_recovery_survives_heartbeat_failure_and_never_admits(self):
-        class Client:
-            def heartbeat(self, state, bindings):
-                raise ChannelError("harness_binding_unavailable", 422)
-        class Runner:
-            client = Client()
-            def run_once(self, *, allow_new=True):
-                if allow_new:
-                    raise AssertionError("Must not launch during recovery")
-                return {"outcome": "succeeded", "liveness": "stopped_confirmed"}
-        self.assertEqual(node_tick(Runner())["outcome"], "succeeded")
+        record = {"task": {"ledger_instance": self.config.ledger_instance, "identity": {"source": self.config.source}},
+                  "result": {"evidence": "fixture"}, "acknowledged": False}
+        runner = self.runner([record])
+        runner.client.heartbeat.side_effect = ChannelError("harness_binding_unavailable", 422)
+        with patch.object(runner, "_upload", return_value={"outcome": "succeeded"}) as upload:
+            self.assertEqual(node_tick(runner)["outcome"], "succeeded")
+        upload.assert_called_once_with(record)
+        runner.client.heartbeat.assert_called_once_with("attention", [])
+        runner.client.next_task.assert_not_called()
 
 
 if __name__ == "__main__":

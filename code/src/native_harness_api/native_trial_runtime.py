@@ -130,6 +130,12 @@ class NativeTrialConfig(RuntimeConfig):
         clean = False
         reusable = False
         engine = None
+
+        def mark_execution():
+            nonlocal begun
+            # Only an ambiguous durable write requires retaining ownership.
+            begun = True
+
         try:
             if profile.state != 'authenticated_confirmed': raise ValueError('Profile not ready')
             if self.expected_profile_id is not None and profile.root.name != self.expected_profile_id:
@@ -143,13 +149,14 @@ class NativeTrialConfig(RuntimeConfig):
             workspace = profile.root / 'workspace' / ('request-' + uuid.uuid4().hex)
             with timed_stage('workbuddy.workspace_create'):
                 workspace.mkdir()
-            with timed_stage('workbuddy.profile_verify'):
-                profile.verify()
-            begun = True  # Ambiguous durable state writes must also retain ownership.
+            if not self.workbuddy_node_adapter:
+                with timed_stage('workbuddy.profile_verify'):
+                    profile.verify()
+                mark_execution()
             try:
                 with timed_stage('workbuddy.profile_prepare'):
                     if self.workbuddy_node_adapter:
-                        env = profile.begin_node_execution(assets['host_node'])
+                        env = profile.begin_node_execution(assets['host_node'], before_mark=mark_execution)
                         trace_pipe = self.workbuddy_node_adapter == PIPE_ADAPTER_ID and trace_enabled()
                         if trace_pipe:
                             env['NATIVE_HARNESS_PIPE_TIMING'] = '1'
@@ -182,7 +189,7 @@ class NativeTrialConfig(RuntimeConfig):
                 if clean:
                     profile.finish_execution(cleanup_confirmed=True)
                     reusable = True
-                else:
+                elif begun:
                     profile.quarantine()
         finally:
             if begun and not reusable:

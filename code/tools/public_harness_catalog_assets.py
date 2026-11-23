@@ -1,6 +1,7 @@
 """Pinned public assets, data-only acquisition. No automatic entry point or hooks."""
 from base64 import b64decode, b64encode
 from binascii import Error as Base64Error
+import errno
 import hashlib
 import json
 import os
@@ -36,6 +37,41 @@ _INLINE_MAP = b'\n// Native Harness inline source map\n' + _MAP_DIRECTIVE + b'da
 class AssetError(RuntimeError):
     pass
 
+if os.name == 'nt':
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    _create_file = _kernel32.CreateFileW
+    _create_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                             wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _create_file.restype = wintypes.HANDLE
+    _close_handle = _kernel32.CloseHandle
+    _close_handle.argtypes = [wintypes.HANDLE]
+    _close_handle.restype = wintypes.BOOL
+    _invalid_handle = ctypes.c_void_p(-1).value
+
+    def _open_tree_file(path, flags):
+        generic_read, share_read, open_existing = 0x80000000, 1, 3
+        open_reparse_point = 0x00200000
+        handle = _create_file(path, generic_read, share_read, None, open_existing, open_reparse_point, None)
+        if handle == _invalid_handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return msvcrt.open_osfhandle(handle, flags)
+        except BaseException:
+            _close_handle(handle)
+            raise
+else:
+    def _open_tree_file(path, flags):
+        try:
+            return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise AssetError('UNSAFE_FILE') from error
+            raise
+
 def sha(path):
     h = hashlib.sha256()
     with Path(path).open('rb') as source:
@@ -44,7 +80,9 @@ def sha(path):
     return h.hexdigest()
 
 def regular(path):
-    info = Path(path).lstat()
+    return _regular_info(Path(path).lstat())
+
+def _regular_info(info):
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, 'st_file_attributes', 0) & 0x400:
         raise AssetError('UNSAFE_FILE')
     return info
@@ -65,30 +103,43 @@ def member_parts(name):
             raise AssetError('UNSAFE_MEMBER')
     return tuple(parts)
 
+class _Inventory:
+    def __init__(self):
+        self.nodes, self.explicit, self.total = {}, set(), 0
+
+    def add(self, entries):
+        if len(self.explicit) + len(entries) > MAX_FILES:
+            raise AssetError('ENTRY_LIMIT')
+        for name, size, is_dir in entries:
+            parts = member_parts(name)
+            if not isinstance(size, int) or size < 0 or size > MAX_FILE or (is_dir and size):
+                raise AssetError('SIZE_LIMIT')
+            self.total += size
+            if self.total > MAX_TOTAL:
+                raise AssetError('TOTAL_LIMIT')
+            spelling = '/'.join(parts)
+            entry_key = spelling.casefold()
+            kind = is_dir
+            key = entry_key
+            while spelling:
+                old = self.nodes.get(key)
+                if old is not None:
+                    if old != (spelling, kind):
+                        raise AssetError('MEMBER_ALIAS')
+                    # A registered node already has validated ancestors.
+                    break
+                self.nodes[key] = (spelling, kind)
+                spelling = spelling.rpartition('/')[0]
+                key, kind = spelling.casefold(), True
+            if entry_key in self.explicit:
+                raise AssetError('DUPLICATE_MEMBER')
+            self.explicit.add(entry_key)
+
 def validate_inventory(entries):
     """entries: (name, size, is_directory); reject aliases even in parent names."""
-    if len(entries) > MAX_FILES:
-        raise AssetError('ENTRY_LIMIT')
-    nodes, explicit, total = {}, set(), 0
-    for name, size, is_dir in entries:
-        parts = member_parts(name)
-        if not isinstance(size, int) or size < 0 or size > MAX_FILE or (is_dir and size):
-            raise AssetError('SIZE_LIMIT')
-        total += size
-        if total > MAX_TOTAL:
-            raise AssetError('TOTAL_LIMIT')
-        for i in range(1, len(parts) + 1):
-            spelling = '/'.join(parts[:i]); key = spelling.casefold()
-            kind = is_dir if i == len(parts) else True
-            old = nodes.get(key)
-            if old is not None and old != (spelling, kind):
-                raise AssetError('MEMBER_ALIAS')
-            nodes[key] = (spelling, kind)
-        key = '/'.join(parts).casefold()
-        if key in explicit:
-            raise AssetError('DUPLICATE_MEMBER')
-        explicit.add(key)
-    return total
+    inventory = _Inventory()
+    inventory.add(entries)
+    return inventory.total
 
 def _write(target, name, source, size):
     dest = target.joinpath(*member_parts(name))
@@ -188,7 +239,7 @@ def split_source_map(name, bundled):
     return prefix + b'\n' + _external_map_footer(name) + bundled[len(trimmed):], mapping
 
 
-def declaration_records(stream):
+def declaration_records(stream, *, _inventory=None):
     """Read and hash stored declaration members without extracting them."""
     try:
         with zipfile.ZipFile(stream) as bundle:
@@ -201,7 +252,8 @@ def declaration_records(stream):
                         or member.file_size != member.compress_size or member.external_attr & 0x400
                         or not stat.S_ISREG(member.external_attr >> 16)):
                     raise AssetError('INVALID_DECLARATION_MEMBER')
-            validate_inventory([(m.filename, m.file_size, False) for m in members])
+            inventory = _inventory if _inventory is not None else _Inventory()
+            inventory.add([(m.filename, m.file_size, False) for m in members])
             records = []
             for member in members:
                 with bundle.open(member) as source:
@@ -224,36 +276,47 @@ def tree_manifest(records):
     return {'sha256': digest, 'files': len(records), 'bytes': sum(record[1] for record in records)}
 
 
-def tree_digest(root, *, declarations=None, inline_maps=False, file_pins=None):
+def tree_digest(root, *, declaration_stream=None, file_pins=None):
+    inventory = None
+    if declaration_stream is not None:
+        # Archive members are checked before the payload is opened. Reuse that
+        # namespace for the files and source maps in the same pinned tree.
+        inventory = _Inventory()
+        declarations = declaration_records(declaration_stream, _inventory=inventory)
     directory(root)
     records, count, total = [], 0, 0
+    buffer = memoryview(bytearray(256 * 1024))
     for current, dirs, files in os.walk(root, followlinks=False):
         for name in dirs:
             directory(Path(current) / name)
         for name in files:
             path = Path(current) / name
-            info = regular(path)
-            count += 1
-            total += info.st_size
-            if count > MAX_FILES or total > MAX_TOTAL:
-                raise AssetError('TREE_LIMIT')
             relative = path.relative_to(root).as_posix()
-            if inline_maps and path.suffix.lower() in JS_SUFFIXES:
-                if info.st_size > MAX_FILE:
-                    raise AssetError('SIZE_LIMIT')
-                with path.open('rb') as stream:
+            with open(path, 'rb', buffering=0, opener=_open_tree_file) as stream:
+                # Type, link count, size and contents refer to the same object.
+                info = _regular_info(os.fstat(stream.fileno()))
+                count += 1
+                total += info.st_size
+                if count > MAX_FILES or total > MAX_TOTAL:
+                    raise AssetError('TREE_LIMIT')
+                if inventory is not None and path.suffix.lower() in JS_SUFFIXES:
+                    if info.st_size > MAX_FILE:
+                        raise AssetError('SIZE_LIMIT')
                     data = stream.read(info.st_size + 1)
-                if len(data) != info.st_size:
-                    raise AssetError('MEMBER_SIZE_MISMATCH')
-                source, mapping = split_source_map(relative, data)
-                records.append([relative, len(source), hashlib.sha256(source).hexdigest()])
-                if mapping is not None:
-                    records.append([relative + '.map', len(mapping), hashlib.sha256(mapping).hexdigest()])
-            else:
-                records.append([relative, info.st_size, sha(path)])
-    if inline_maps or declarations is not None:
-        records.extend(declarations or ())
-        validate_inventory([(name, size, False) for name, size, _ in records])
+                    if len(data) != info.st_size:
+                        raise AssetError('MEMBER_SIZE_MISMATCH')
+                    source, mapping = split_source_map(relative, data)
+                    records.append([relative, len(source), hashlib.sha256(source).hexdigest()])
+                    if mapping is not None:
+                        records.append([relative + '.map', len(mapping), hashlib.sha256(mapping).hexdigest()])
+                else:
+                    checksum = hashlib.sha256()
+                    while length := stream.readinto(buffer):
+                        checksum.update(buffer[:length])
+                    records.append([relative, info.st_size, checksum.hexdigest()])
+    if inventory is not None:
+        inventory.add([(name, size, False) for name, size, _ in records])
+        records.extend(declarations)
     if file_pins is not None:
         found = {name: checksum for name, _, checksum in records if name in file_pins}
         if found != file_pins:

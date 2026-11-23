@@ -46,11 +46,13 @@ class WorkBuddyNodeSession(PublicSfeSession):
         'Workspace Product provisioning is unavailable': 'product_provision_required',
     }
 
-    def __init__(self, *, expected_account_digest, capture_account=False, product_version='5.9.3',
+    def __init__(self, *, expected_account_digest, capture_account=False, retain_verified_uid=False, product_version='5.9.3',
                  trace_pipe=False, **kwargs):
         super().__init__(expected_account_digest='0' * 64 if capture_account else expected_account_digest, **kwargs)
         self._capture_account = capture_account
+        self._retain_verified_uid = retain_verified_uid
         self.identity = None
+        self.verified_uid = None
         self.restored_digest = None
         self._product_revision = None
         self._restoring = False
@@ -140,6 +142,8 @@ class WorkBuddyNodeSession(PublicSfeSession):
             return
         check(self._capture_account or digest == self.expected_account_digest)
         self.restored_digest = digest
+        if self._retain_verified_uid and digest == self.expected_account_digest:
+            self.verified_uid = value['account']['id']
         if self._capture_account:
             who = value['account']
             self.identity = (who['id'], who.get('displayName'), (who.get('organization') or {}).get('id'))
@@ -179,12 +183,23 @@ class WorkBuddyNodeOwnedSession(PublicSfeOwnedSession):
 class WorkBuddyRecoverySession(WorkBuddyNodeOwnedSession):
     REPORT_INTERRUPTION = True
 
-    def __init__(self, transport, *, capture_account, product_version='5.9.3'):
+    def __init__(self, transport, *, capture_account, retain_verified_uid=False, product_version='5.9.3'):
         super().__init__(transport, product_version=product_version)
         self.capture_account = capture_account
+        self.retain_verified_uid = retain_verified_uid
 
     def _make_protocol(self, **kwargs):
-        return super()._make_protocol(capture_account=self.capture_account, **kwargs)
+        return super()._make_protocol(capture_account=self.capture_account,
+                                      retain_verified_uid=self.retain_verified_uid, **kwargs)
 
     def _stages(self, workspace, model_id, prompt):
         return [(self.protocol.start, lambda: self.protocol.ready)]
+
+
+class WorkBuddyWarmupSession(WorkBuddyNodeOwnedSession):
+    """Open and close an empty session through the official managed protocol."""
+
+    def _stages(self, workspace, model_id, prompt):
+        if prompt is not None:
+            raise ValueError('Warmup does not accept a prompt')
+        return super()._stages(workspace, model_id, prompt)[:3]

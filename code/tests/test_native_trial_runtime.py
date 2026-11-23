@@ -75,7 +75,9 @@ class NativeRuntimeTests(unittest.TestCase):
   result = {'cleanup_confirmed': True, 'fault': None, 'session': {}}
   env = {'HOME': str(self.root/'home')}
 
-  def prepare(_):
+  def prepare(_, *, before_mark):
+   self.profile.verify()
+   before_mark()
    self.profile.begin_execution()
    return env
 
@@ -86,9 +88,34 @@ class NativeRuntimeTests(unittest.TestCase):
        patch('native_harness_api.workbuddy_node_session.WorkBuddyNodeOwnedSession') as engine:
    engine.return_value.run.return_value = result
    self.assertEqual(config.invoke(model_id='model', messages=[{'role':'user','content':'fixture'}]), result)
-  combined.assert_called_once_with(assets['host_node'])
+  self.assertEqual(combined.call_count, 1)
+  self.assertEqual(combined.call_args.args, (assets['host_node'],))
   self.assertEqual(engine.return_value.run.call_args.args[2], env)
   self.assertEqual(self.profile.calls, ['verify', 'begin', 'complete', 'close'])
+
+ def test_workbuddy_node_retains_only_ambiguous_execution_mark(self):
+  from dataclasses import replace
+  from native_harness_api.workbuddy_node_assets import PIPE_ADAPTER_ID
+
+  config = replace(self.config, workbuddy_node_adapter=PIPE_ADAPTER_ID)
+  for ambiguous in (False, True):
+   with self.subTest(ambiguous=ambiguous):
+    self.profile = Profile(self.root)
+
+    def prepare(_, *, before_mark):
+     if ambiguous:
+      before_mark()
+     raise RuntimeError('fixture failure')
+
+    with patch('native_harness_api.native_trial_runtime._tools', self.tools), \
+         patch('public_harness_runtime_assets.verify_node_runtime_assets', return_value=self.assets), \
+         patch.object(self.profile, 'begin_node_execution', create=True, side_effect=prepare), \
+         patch('native_harness_api.workbuddy_node_session.WorkBuddyNodeOwnedSession') as engine, \
+         self.assertRaises(RuntimeError):
+     config.invoke(model_id='model', messages=[{'role':'user','content':'fixture'}])
+    engine.assert_not_called()
+    self.assertEqual(self.profile.calls, ['quarantine'] if ambiguous else ['close'])
+    self.assertEqual(self.profile in _QUARANTINED_PROFILES, ambiguous)
 
  def test_owned_fixture_through_native_adapter_once(self):
   import os,sys

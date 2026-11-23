@@ -228,7 +228,8 @@ class NodePolicy:
 
 
 class Runner:
-    def __init__(self, client, journal: Journal, adapter, *, policy: NodePolicy, before_start=None):
+    def __init__(self, client, journal: Journal, adapter, *, policy: NodePolicy, before_start=None,
+                 resident=None):
         if type(policy) is not NodePolicy:
             raise ValueError('An explicit immutable NodePolicy is required')
         self.policy = policy
@@ -236,6 +237,17 @@ class Runner:
         self.trace_timing = False
         # A test-only crash/barrier injection, never loaded from external input.
         self.before_start = before_start
+        self.resident = resident
+
+    def close(self):
+        if self.resident is not None and not self.resident.close():
+            raise RuntimeError('Resident WorkBuddy cleanup is unconfirmed')
+
+    def _report_attention(self):
+        try:
+            self.client.heartbeat('attention', [])
+        except Exception:
+            pass  # An advisory heartbeat cannot block recovery.
 
     @staticmethod
     def _safe_result(task, value):
@@ -327,37 +339,57 @@ class Runner:
             self.journal.save(record)  # Must succeed before any upload or slot reuse.
         return self._upload(record)
 
-    def run_once(self, *, allow_new=True):
+    def _recover(self):
+        for record in self.journal.records():
+            frozen = record['task']
+            if (frozen.get('ledger_instance') != self.policy.ledger_instance
+                    or frozen.get('identity', {}).get('source') != self.policy.source):
+                # A changed route must not receive an old operation's data.
+                # Keep its slot quarantined until the original route returns.
+                return {'outcome': record['outcome'], 'liveness': record['liveness'],
+                        'code': 'ROUTE_RECONCILIATION_REQUIRED'}
+            if record.get('result'):
+                if not record.get('acknowledged'):
+                    return self._upload(record)
+                if record['liveness'] != 'stopped_confirmed':
+                    return {'outcome': record['outcome'], 'liveness': record['liveness'], 'code': 'SLOT_QUARANTINED'}
+                continue
+            # Any durable pre-start request might have received a grant.
+            # Recovery is read-only; lack of evidence never means re-spawn.
+            if record.get('grant'):
+                try:
+                    result = self.adapter.reconcile(record['task'], record['grant'])
+                    if result is not None:
+                        return self._accept(record, result)
+                except Exception:
+                    pass
+            return self._observe(record)
+        return None
+
+    def run_once(self, *, allow_new=True, report_readiness=False, wait_for_task=False):
         if type(allow_new) is not bool:
             raise ValueError('allow_new must be a boolean')
         with self.journal.locked():
-            for record in self.journal.records():
-                frozen = record['task']
-                if (frozen.get('ledger_instance') != self.policy.ledger_instance
-                        or frozen.get('identity', {}).get('source') != self.policy.source):
-                    # A changed route must not receive an old operation's data.
-                    # Keep its slot quarantined until the original route returns.
-                    return {'outcome': record['outcome'], 'liveness': record['liveness'],
-                            'code': 'ROUTE_RECONCILIATION_REQUIRED'}
-                if record.get('result'):
-                    if not record.get('acknowledged'):
-                        return self._upload(record)
-                    if record['liveness'] != 'stopped_confirmed':
-                        return {'outcome': record['outcome'], 'liveness': record['liveness'], 'code': 'SLOT_QUARANTINED'}
-                    continue
-                # Any durable pre-start request might have received a grant.
-                # Recovery is read-only; lack of evidence never means re-spawn.
-                if record.get('grant'):
-                    try:
-                        result = self.adapter.reconcile(record['task'], record['grant'])
-                        if result is not None:
-                            return self._accept(record, result)
-                    except Exception:
-                        pass
-                return self._observe(record)
+            recovered = self._recover()
+            if recovered is not None:
+                if report_readiness:
+                    self._report_attention()
+                return recovered
             if not allow_new:
                 return {'outcome': 'idle'}
-            offer = self.client.next_task()
+            if self.resident is not None:
+                try:
+                    self.resident.prepare()
+                except Exception:
+                    if report_readiness:
+                        self._report_attention()
+                    raise
+            if report_readiness:
+                self.client.heartbeat('available', [digest(b.wire()) for b in self.policy.bindings])
+            if wait_for_task and getattr(self.client, 'task_wait_supported', False) is True:
+                offer = self.client.next_task(wait=True)
+            else:
+                offer = self.client.next_task()
             if offer is None:
                 return {'outcome': 'idle'}
             task = self.policy.validate_offer(offer)
@@ -365,7 +397,15 @@ class Runner:
             if self.journal.get(task_id):
                 return {'outcome': 'replayed', 'code': 'ALREADY_CONSUMED'}
             with trace_task(task_id, enabled=self.trace_timing):
-                return self._start_task(task, task_id, attempt_id)
+                if self.resident is None:
+                    return self._start_task(task, task_id, attempt_id)
+                try:
+                    with self.resident.prepare_task():
+                        return self._start_task(task, task_id, attempt_id)
+                except Exception:
+                    if report_readiness:
+                        self._report_attention()
+                    raise
 
     def _start_task(self, task, task_id, attempt_id):
         # Called under the same journal lock as recovery and admission.

@@ -6,7 +6,7 @@ from unittest.mock import patch
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
 import public_harness_runtime_assets as a
-from public_harness_catalog_assets import tree_digest,sha,AssetError
+from public_harness_catalog_assets import tree_digest,sha,AssetError,_open_tree_file
 class AssetsTests(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name).resolve()
@@ -54,3 +54,22 @@ class AssetsTests(unittest.TestCase):
   with patch('public_harness_catalog_assets.MAX_TOTAL', 1):
    with self.assertRaisesRegex(AssetError, 'TREE_LIMIT'):
     tree_digest(self.root / 'node')
+
+ def test_tree_rejects_file_symlink(self):
+  link = self.node.with_name('alias.exe')
+  try:
+   link.symlink_to(self.node)
+  except OSError:
+   self.skipTest('symlink unavailable')
+  with self.assertRaisesRegex(AssetError, 'UNSAFE_FILE'):
+   tree_digest(self.root / 'node')
+
+ @unittest.skipUnless(os.name == 'nt', 'Windows sharing semantics')
+ def test_tree_read_blocks_writes_and_replacement_until_close(self):
+  with open(self.node, 'rb', opener=_open_tree_file) as source:
+   self.assertEqual(source.read(), b'fixture')
+   with self.assertRaises(PermissionError):
+    self.node.write_bytes(b'replacement')
+   with self.assertRaises(PermissionError):
+    self.node.rename(self.node.with_name('moved.exe'))
+  self.node.write_bytes(b'replacement')

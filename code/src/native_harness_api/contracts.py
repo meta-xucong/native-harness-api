@@ -7,6 +7,7 @@ import re
 from .errors import ChannelError
 
 CONTRACT = "harness.invoke.v1"
+TASK_WAIT_MS = 2000
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_RESULT_BYTES = 256 * 1024  # Aggregate decoded UTF-8 text/refusal bytes.
 MAX_RESULT_WIRE_BYTES = 6 * MAX_RESULT_BYTES + 4096  # JSON escapes + bounded envelope.

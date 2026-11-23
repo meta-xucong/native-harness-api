@@ -76,15 +76,19 @@ class PublicSfeOwnedTests(unittest.TestCase):
         self.assertEqual([row['stage'] for row in records
                           if row['event'] == 'end' and row['stage'] != 'harness.bootstrap_rpc'], [
             'harness.process_start', 'harness.bootstrap', 'harness.session_new',
-            'harness.model_select', 'harness.turn',
+            'harness.model_select', 'harness.turn', 'harness.session_close',
         ])
         methods = [row for row in records if row['stage'] == 'harness.bootstrap_rpc' and row['event'] == 'end']
         self.assertEqual([row['method'] for row in methods], ['initialize', 'product/read', 'account/read', 'auth/status'])
-        for row, minimum in zip(methods, (25, 70, 110, 45)):
-            self.assertGreaterEqual(row['elapsed_ms'], minimum)
+        # Windows can quantize monotonic timestamps to a 15.6 ms clock tick.
+        for row, fixture_delay_ms in zip(methods, (30, 80, 120, 50)):
+            self.assertGreaterEqual(row['elapsed_ms'], fixture_delay_ms - 16)
             self.assertIs(row['raised'], False)
         bootstrap, = [row for row in records if row['stage'] == 'harness.bootstrap' and row['event'] == 'end']
-        self.assertGreater(bootstrap['elapsed_ms'], sum(row['elapsed_ms'] for row in methods))
+        # Each elapsed time is rounded independently to the nearest microsecond.
+        rounding_error_ms = (len(methods) + 1) * 0.0005
+        self.assertGreaterEqual(bootstrap['elapsed_ms'] + rounding_error_ms,
+                                sum(row['elapsed_ms'] for row in methods))
         self.assertEqual({row['task_id'] for row in records}, {'local-task'})
         self.assertNotIn('synthetic', log.getvalue())
 

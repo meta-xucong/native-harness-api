@@ -4,6 +4,8 @@ Sub2API 继续使用普通 OpenAI Provider。Provider 和 Windows Node 可以通
 
 Native 任务合同和事件事务来自同项目的 Render Bridge `c63479e135ac49d7a25a1c0d261b647d16679dbe`。服务保留 `/bridge/v1` 和 `/bridge/node/v1` 下 Provider 和 Node 使用的路径。服务端运行于需要 Pydantic 2 的 Python 环境。Windows Node 包继续使用自己的 Python 和 WorkBuddy 资产。任务服务在 `127.0.0.1` 上监听并使用独立 TLS 证书配置及 Source、Node 凭据。原 Sub2API Key 和 Provider bearer 仍属于各自的接入层。
 
+支持长轮询的 Native 服务通过 Node 心跳回执返回 `native_task_wait_ms: 2000`。持续运行的 Node 可在同一任务查询接口带 `X-Native-Task-Wait-Ms: 2000`，无任务时等待至多两秒，有任务提交入账后立即唤醒。等待期间不占用 SQLite 事务。单次检查、恢复和不公布此能力的 Bridge 保持原来的请求方式及 `poll_seconds` 行为。Node 仍凭原领取、启动授权和 journal 执行。
+
 ## 导入和启动
 
 先关闭旧 Bridge 与 Provider 的新准入，核对 Node journal 的回执并停止原任务服务。用 SQLite backup 分别备份原本机隔离账本与 journal。配置包含 `schema_version: 1`、新数据库的绝对路径 `database`、端口、`tls_certfile`、`tls_keyfile` 和 `harness`。将原 `source_id`、`workspace_id`、`node_id`、`executor_instance` 与原 `harness` 配置放在同一个 `harness` 对象内，保留原 ledger、owner、binding，并设置 `accepting_new: false`。可以显式设置两个凭据的环境变量名 `source_token_env` 和 `node_token_env`。配置文件里只写变量名。

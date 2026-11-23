@@ -258,7 +258,8 @@ class PublicSfeOwnedSession:
             self._send_deadline = graceful_end
             try:
                 if self._io_ready:
-                    self._begin_close(graceful_end)
+                    with timed_stage('harness.session_close'):
+                        self._begin_close(graceful_end)
                     # Writer owns stdin close, avoiding a blocking close on this
                     # orchestration thread. FIFO ensures no command follows EOF.
                     self._writes.put_nowait(None)

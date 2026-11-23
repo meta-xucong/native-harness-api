@@ -277,6 +277,8 @@ class WinSecurity:
 def _info(path, directory):
     info = Path(_win32_name(path)).lstat()
     require(not stat.S_ISLNK(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & 0x400)
+    if directory is None:
+        directory = stat.S_ISDIR(info.st_mode)
     require(stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
     return info
 
@@ -526,9 +528,9 @@ class ManagedProfile:
                     if _is_inetcache_compat_junction(path, self.root, self._security):
                         # Its target is a sibling that is validated and traversed normally.
                         continue
-                    info = entry.stat(follow_symlinks=False)
-                    is_dir = stat.S_ISDIR(info.st_mode)
-                    _info(path, is_dir)
+                    # lstat supplies the hard-link count as well as the kind
+                    # and reparse attributes for this same path observation.
+                    is_dir = stat.S_ISDIR(_info(path, None).st_mode)
                     if _is_workbuddy_app_data_path(path, self.root):
                         self._security.check_workbuddy_app_data(path, is_dir, _workbuddy_app_data_root(self.root))
                     elif _is_workbuddy_windows_cache_file(path, self.root, is_dir):
@@ -554,27 +556,38 @@ class ManagedProfile:
                 (self.state == 'login_started' and state not in ('fresh', 'login_started')))
         self._replace(state, confirmed_account_digest)
 
-    def _replace(self, state, digest):
+    def _replace(self, state, digest, *, before_mark=None, full_readback=True):
         self.verify()
         data = dict(self._data, state=state, confirmed_account_digest=digest)
         _check_manifest(data, self.root.name, self._security.sid, self.policy)
         temporary = self.root / ('metadata-' + uuid.uuid4().hex + '.tmp')
+        if before_mark is not None:
+            before_mark()
         _write_new(temporary, _json(data), self._security)
         os.replace(temporary, self.root / MANIFEST)
         self._data = data
-        self.verify()
+        if full_readback:
+            self.verify()
+        else:
+            self._control()
 
-    @_api
-    def begin_execution(self):
-        """Persist before spawn. A process crash must never silently release this gate."""
+    def _begin_execution(self, before_mark, *, full_readback):
         require(self.state == 'authenticated_confirmed' and not self._execution_owner)
-        self._replace('execution_started', self.expected_account_digest)
+        self._replace('execution_started', self.expected_account_digest,
+                      before_mark=before_mark, full_readback=full_readback)
         self._execution_owner = True
 
     @_api
-    def begin_node_execution(self, host_node):
+    def begin_execution(self, *, before_mark=None):
+        """Persist before spawn. A process crash must never silently release this gate."""
+        self._begin_execution(before_mark, full_readback=True)
+
+    @_api
+    def begin_node_execution(self, host_node, *, before_mark=None):
         """Persist the execution marker and prepare the environment from its verified profile."""
-        self.begin_execution()
+        # No native process has been launched. The marker write modifies only
+        # the manifest under the same profile lock, after a complete ACL walk.
+        self._begin_execution(before_mark, full_readback=False)
         return self._build_environment(host_node, node_runtime=True)
 
     @_api

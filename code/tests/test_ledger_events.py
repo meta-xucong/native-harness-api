@@ -1,8 +1,11 @@
 """Native ledger event-format compatibility; all tasks are temporary fixtures."""
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from email.message import Message as HTTPMessage
 from pathlib import Path
+from threading import Event
+from unittest.mock import patch
 
 from native_harness_api.ledger_contract import (
     ClientRequest, HarnessBinding, HarnessConfig, HarnessCreate, Identity, InvokeRequest,
@@ -10,6 +13,7 @@ from native_harness_api.ledger_contract import (
 )
 from native_harness_api.ledger_store import NativeLedger
 from native_harness_api.ledger_http import LedgerHTTP
+from native_harness_api.contracts import TASK_WAIT_MS
 from native_harness_api.errors import ChannelError
 from native_harness_api.ledger_events import MAX_TEXT_BYTES
 
@@ -30,15 +34,17 @@ class NativeLedgerEventFormatTests(unittest.TestCase):
         self.ledger.report_harness_heartbeat(self.scope,'node','executor',{
             'state':'available','binding_digests':[digest(self.binding.wire())]})
 
-    def started_task(self, operation):
+    def task_payload(self, operation):
         identity=Identity(source='source',tenant='tenant',principal='principal',operation=operation)
         message=Message(role='user',content='synthetic only')
         client=ClientRequest(model=self.binding.model_alias,messages=[message],stream=False,n=1)
         request=InvokeRequest(binding=self.binding,messages=[message],client_request=client)
-        payload=HarnessCreate(schema_version='harness.invoke.v1',origin_key='h_'+digest(identity.model_dump()),
+        return HarnessCreate(schema_version='harness.invoke.v1',origin_key='h_'+digest(identity.model_dump()),
                               identity=identity,request_digest=digest(client.model_dump()),
                               ledger_instance='ledger',request=request).model_dump()
-        task=self.ledger.create_harness_task(self.scope,payload)
+
+    def started_task(self, operation):
+        task=self.ledger.create_harness_task(self.scope,self.task_payload(operation))
         claim=self.ledger.claim(self.scope,task['remote_task_id'],'node','executor')
         grant=self.ledger.start(self.scope,task['remote_task_id'],claim['claim_id'],'node','executor')
         return task['remote_task_id'],claim['claim_id'],grant['start_grant_id']
@@ -95,6 +101,43 @@ class NativeLedgerEventFormatTests(unittest.TestCase):
         status,page,_=http.handle('GET',path,headers,None)
         self.assertEqual(status,200)
         self.assertEqual(page['schema_version'],'native-events-v2')
+
+    def test_waiting_node_wakes_after_committed_task(self):
+        http = LedgerHTTP(self.ledger, 'source-secret-123456', 'node-secret-123456')
+        node = HTTPMessage()
+        node['Authorization'] = 'Bearer node-secret-123456'
+        source = HTTPMessage()
+        source['Authorization'] = 'Bearer source-secret-123456'
+        _, receipt, _ = http.handle('POST', '/bridge/node/v1/harness-heartbeat', node,
+                                    {'state': 'available', 'binding_digests': [digest(self.binding.wire())]})
+        self.assertEqual(receipt['native_task_wait_ms'], TASK_WAIT_MS)
+        node['X-Native-Task-Wait-Ms'] = str(TASK_WAIT_MS)
+        path = '/bridge/node/v1/tasks/next'
+        entered = Event()
+        original = http._task_ready.wait
+
+        def observing_wait(timeout):
+            entered.set()
+            return original(timeout)
+
+        with patch.object(http._task_ready, 'wait', side_effect=observing_wait), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(http.handle, 'GET', path, node, None)
+            self.assertTrue(entered.wait(1))
+            _, task, _ = http.handle('POST', '/bridge/v1/tasks', source, self.task_payload('wake-fixture'))
+            self.assertEqual(future.result(1)[:2], (200, {'task_id': task['remote_task_id']}))
+
+    def test_legacy_and_invalid_wait_headers(self):
+        http = LedgerHTTP(self.ledger, 'source-secret-123456', 'node-secret-123456')
+        node = HTTPMessage()
+        node['Authorization'] = 'Bearer node-secret-123456'
+        path = '/bridge/node/v1/tasks/next'
+        with patch.object(http._task_ready, 'wait') as wait:
+            self.assertEqual(http.handle('GET', path, node, None)[:2], (200, {'task_id': None}))
+            node['X-Native-Task-Wait-Ms'] = str(TASK_WAIT_MS + 1)
+            with self.assertRaises(ChannelError) as caught:
+                http.handle('GET', path, node, None)
+            self.assertEqual(caught.exception.status, 400)
+        wait.assert_not_called()
 
     def test_cumulative_delta_text_limit_recovers_legacy_projection(self):
         task,claim,grant=self.started_task('text-limit')

@@ -136,16 +136,73 @@ class WorkBuddyNodeDeclarationTests(unittest.TestCase):
             runtime_assets.verify_node_runtime_assets(installed / 'assets')
 
     def test_executable_is_read_once_but_still_has_an_independent_pin(self):
-        with patch.object(catalog_assets, 'sha', wraps=sha) as tree_sha, \
+        with patch.object(catalog_assets, '_open_tree_file', wraps=catalog_assets._open_tree_file) as tree_open, \
              patch.object(runtime_assets, 'sha', wraps=sha) as entry_sha:
             verified = runtime_assets.verify_node_runtime_assets(self.assets)
-        self.assertEqual(tree_sha.call_args_list.count(unittest.mock.call(verified['host_node'])), 1)
+        self.assertEqual(sum(call.args[0] == str(verified['host_node']) for call in tree_open.call_args_list), 1)
         entry_sha.assert_called_once_with(verified['product_config'])
         version, pins = runtime_assets.NODE_RELEASES[runtime_assets.ADAPTER_ID]
         mismatched = dict(pins, node_exe_sha256='0' * 64)
         with patch.dict(runtime_assets.NODE_RELEASES, {runtime_assets.ADAPTER_ID: (version, mismatched)}):
             with self.assertRaisesRegex(AssetError, 'TREE_FILE_PIN_MISMATCH'):
                 runtime_assets.verify_node_runtime_assets(self.assets)
+
+    def test_packed_inventory_rejects_cross_boundary_aliases(self):
+        with zipfile.ZipFile(self.build('aliases.zip')) as bundle:
+            bundle.extractall(self.root / 'aliases')
+        assets = self.root / 'aliases' / 'assets'
+        for relative in ('Lib/extra.js', 'lib/api.d.ts/extra.js'):
+            with self.subTest(relative=relative):
+                added = assets / 'harness' / relative
+                # Use a packed spelling collision that is reproducible on NTFS.
+                if relative.startswith('Lib/'):
+                    archive = assets / 'harness.declarations.zip'
+                    original = archive.read_bytes()
+                    with zipfile.ZipFile(BytesIO(original)) as source, zipfile.ZipFile(archive, 'w') as changed:
+                        info, = source.infolist()
+                        contents = source.read(info)
+                        info.filename = 'Lib/api.d.ts'
+                        changed.writestr(info, contents)
+                    try:
+                        with self.assertRaisesRegex(AssetError, 'MEMBER_ALIAS'):
+                            runtime_assets.verify_node_runtime_assets(assets)
+                    finally:
+                        archive.write_bytes(original)
+                else:
+                    added.parent.mkdir()
+                    added.write_bytes(b'fixture')
+                    try:
+                        with self.assertRaisesRegex(AssetError, 'MEMBER_ALIAS'):
+                            runtime_assets.verify_node_runtime_assets(assets)
+                    finally:
+                        added.unlink()
+                        added.parent.rmdir()
+
+    def test_unsafe_declaration_name_is_rejected_before_reading_payload(self):
+        payload = BytesIO()
+        with zipfile.ZipFile(payload, 'w') as archive:
+            info = zipfile.ZipInfo('../fixture.d.ts')
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, b'must not read')
+        payload.seek(0)
+        with patch.object(zipfile.ZipFile, 'open', side_effect=AssertionError('unsafe member opened')), \
+             self.assertRaisesRegex(AssetError, 'UNSAFE_MEMBER'):
+            tree_digest(self.assets / 'harness', declaration_stream=payload)
+
+    def test_packed_inventory_combines_entry_and_size_limits(self):
+        root = self.root / 'combined'
+        root.mkdir()
+        (root / 'file.txt').write_bytes(b'12345')
+        payload = BytesIO()
+        with zipfile.ZipFile(payload, 'w') as archive:
+            info = zipfile.ZipInfo('fixture.d.ts')
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, b'67890')
+        for limit, code in (({'MAX_TOTAL': 9}, 'TOTAL_LIMIT'), ({'MAX_FILES': 1}, 'ENTRY_LIMIT')):
+            with self.subTest(code=code), patch.multiple(catalog_assets, **limit):
+                payload.seek(0)
+                with self.assertRaisesRegex(AssetError, code):
+                    tree_digest(root, declaration_stream=payload)
 
     def test_deferred_tools_are_verified_on_demand_and_in_the_client_archive(self):
         host = b.NODE_EXE.removeprefix('node/')

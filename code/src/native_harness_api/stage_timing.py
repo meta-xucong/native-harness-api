@@ -48,11 +48,11 @@ def begin_stage(stage, **fields):
     return task_id, stage, time.monotonic_ns(), fields
 
 
-def end_stage(timing, *, raised=False):
+def end_stage(timing, *, raised=False, **outcome):
     if timing is not None:
         task_id, stage, started, fields = timing
         elapsed_ms = round((time.monotonic_ns() - started) / 1_000_000, 3)
-        _emit(task_id, stage, 'end', elapsed_ms=elapsed_ms, raised=raised, **fields)
+        _emit(task_id, stage, 'end', elapsed_ms=elapsed_ms, raised=raised, **fields, **outcome)
 
 
 def record_stage(stage, *, elapsed_ms):

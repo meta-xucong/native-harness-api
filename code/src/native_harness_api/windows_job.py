@@ -510,6 +510,30 @@ class OwnedWindowsJob:
                 raise WindowsJobError('JOB_NOT_CREATED')
             return self._accounting()[1]
 
+    def census(self):
+        """Report live process identities only with complete lifetime coverage."""
+        with self._state_lock, self._tracking_lock:
+            if self._closed or not self._job:
+                raise self._error('JOB_CENSUS_UNCONFIRMED')
+            if self._tracking_fault:
+                raise self._error(self._tracking_fault)
+            if not self._capture_current():
+                raise self._error('JOB_CENSUS_UNCONFIRMED')
+            total, active = self._accounting()
+            if self._unclassified or total != len(self._known):
+                raise self._error('JOB_CENSUS_UNCONFIRMED')
+            live = set()
+            for identity, handle in self._known.items():
+                status = self._api.WaitForSingleObject(handle, 0)
+                if status == 258:
+                    live.add(identity)
+                elif status != 0:
+                    raise self._error('TRACKED_WAIT_FAILED')
+            if ({pid for pid, _ in live} != set(self._current_pids()) or len(live) != active
+                    or self._accounting() != (total, active)):
+                raise self._error('JOB_CENSUS_UNCONFIRMED')
+            return frozenset(live), total
+
     def wait_empty(self, timeout=5):
         timeout = _timeout(timeout)
         deadline = time.monotonic() + timeout
