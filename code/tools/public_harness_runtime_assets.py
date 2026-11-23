@@ -12,6 +12,7 @@ from public_harness_catalog_assets import (
 )
 from native_harness_api.workbuddy_node_assets import ADAPTER_ID, NODE_EXE, NODE_ENTRY, NODE_RELEASES, PIPE_ADAPTER_ID
 from native_harness_api.stage_timing import timed_stage
+from workbuddy_node_tools import NODE_STARTUP_TREE, lazy_tools_path, tool_tree
 
 
 def checked_local_path(path):
@@ -51,32 +52,37 @@ def verify_runtime_assets(assets_root):
                      'product_sha256': OVERLAY_SHA}}
 
 
-def node_tree_digest(root, name):
+def node_tree_digest(root, name, *, file_pins=None):
     archive = root / declaration_archive_name(name)
     try:
-        archive.lstat()
+        info = regular(archive)
     except FileNotFoundError:
-        return tree_digest(root / name)
-    if regular(archive).st_size > MAX_FILE:
+        return tree_digest(root / name, file_pins=file_pins)
+    if info.st_size > MAX_FILE:
         raise AssetError('ARCHIVE_SIZE')
     with archive.open('rb') as stream:
         declarations = declaration_records(stream)
-    return tree_digest(root / name, declarations=declarations, inline_maps=True)
+    return tree_digest(root / name, declarations=declarations, inline_maps=True, file_pins=file_pins)
 
 
-def verify_node_runtime_assets(assets_root, *, adapter_id=ADAPTER_ID):
+def verify_node_runtime_assets(assets_root, *, adapter_id=ADAPTER_ID, verify_tools=False):
     version, pins = NODE_RELEASES[adapter_id]
     root = checked_local_path(assets_root)
+    optional = lazy_tools_path(root)
     for name in DECLARATION_TREES:
         with timed_stage(f'workbuddy.verify_{name}_tree'):
-            if node_tree_digest(root, name) != pins[name]:
+            file_pins = {NODE_EXE.removeprefix('node/'): pins['node_exe_sha256']} if name == 'node' else None
+            expected = NODE_STARTUP_TREE if optional is not None and name == 'node' else pins[name]
+            if node_tree_digest(root, name, file_pins=file_pins) != expected:
                 raise AssetError('NODE_RUNTIME_TREE_MISMATCH')
+    if verify_tools and optional is not None:
+        with optional.open('rb') as stream:
+            tool_tree(stream)
     node, launcher, product = (root / name for name in (NODE_EXE, NODE_ENTRY, 'product.json'))
     with timed_stage('workbuddy.verify_entry_files'):
-        for path, wanted in ((node, pins['node_exe_sha256']), (product, pins['product_sha256'])):
-            regular(path)
-            if sha(path) != wanted:
-                raise AssetError('NODE_RUNTIME_FILE_MISMATCH')
+        regular(product)
+        if sha(product) != pins['product_sha256']:
+            raise AssetError('NODE_RUNTIME_FILE_MISMATCH')
         regular(launcher)
     return {'adapter_id': adapter_id, 'host_node': node, 'launcher': launcher,
             'product_config': product, 'product_version': version}

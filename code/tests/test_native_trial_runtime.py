@@ -64,6 +64,32 @@ class NativeRuntimeTests(unittest.TestCase):
   with patch('native_harness_api.native_trial_runtime._tools',self.tools):
    self.profile.state='unknown_retained';r=self.config.runner({'NATIVE_BRIDGE_NODE_TOKEN':'n'*32})
   self.assertEqual(r.policy.mode,'workbuddy_local_trial');self.assertNotIn('begin',self.profile.calls)
+
+ def test_workbuddy_node_uses_combined_execution_preparation(self):
+  from dataclasses import replace
+  from native_harness_api.workbuddy_node_assets import PIPE_ADAPTER_ID
+
+  config = replace(self.config, workbuddy_node_adapter=PIPE_ADAPTER_ID)
+  assets = dict(self.assets, adapter_id=PIPE_ADAPTER_ID, launcher=self.root/'assets/launcher.mjs',
+                product_version='5.11.3')
+  result = {'cleanup_confirmed': True, 'fault': None, 'session': {}}
+  env = {'HOME': str(self.root/'home')}
+
+  def prepare(_):
+   self.profile.begin_execution()
+   return env
+
+  with patch('native_harness_api.native_trial_runtime._tools', self.tools), \
+       patch('public_harness_runtime_assets.verify_node_runtime_assets', return_value=assets), \
+       patch.object(self.profile, 'begin_node_execution', create=True, side_effect=prepare) as combined, \
+       patch('native_harness_api.supervised_acp_transport.SupervisedACPTransport'), \
+       patch('native_harness_api.workbuddy_node_session.WorkBuddyNodeOwnedSession') as engine:
+   engine.return_value.run.return_value = result
+   self.assertEqual(config.invoke(model_id='model', messages=[{'role':'user','content':'fixture'}]), result)
+  combined.assert_called_once_with(assets['host_node'])
+  self.assertEqual(engine.return_value.run.call_args.args[2], env)
+  self.assertEqual(self.profile.calls, ['verify', 'begin', 'complete', 'close'])
+
  def test_owned_fixture_through_native_adapter_once(self):
   import os,sys
   from dataclasses import replace

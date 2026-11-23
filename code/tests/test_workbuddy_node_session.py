@@ -328,10 +328,13 @@ class WorkBuddyNodeSessionTests(unittest.TestCase):
 
     def test_default_package_rejects_legacy_product_but_frozen_v1_config_accepts_it(self):
         pins = NODE_RELEASES[LEGACY_ADAPTER_ID][1]
+        def check_path(path):
+            if path.name.endswith('.declarations.zip'):
+                raise FileNotFoundError
         with patch.object(runtime_assets, 'checked_local_path', return_value=Path('assets')), \
                 patch.object(runtime_assets, 'tree_digest', side_effect=lambda path, **_: pins[path.name]), \
-                patch.object(runtime_assets, 'regular'), \
-                patch.object(runtime_assets, 'sha', side_effect=[pins['node_exe_sha256'], pins['product_sha256']] * 2):
+                patch.object(runtime_assets, 'regular', side_effect=check_path), \
+                patch.object(runtime_assets, 'sha', return_value=pins['product_sha256']):
             with self.assertRaises(runtime_assets.AssetError):
                 runtime_assets.verify_node_runtime_assets(Path('assets'))
             verified = runtime_assets.verify_node_runtime_assets(Path('assets'), adapter_id=LEGACY_ADAPTER_ID)

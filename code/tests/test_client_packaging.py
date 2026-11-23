@@ -10,7 +10,9 @@ import zipfile
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'packaging'))
 import build_client as b
 from public_harness_catalog_assets import AssetError, inline_source_map, split_source_map, tree_digest,sha
+import public_harness_catalog_assets as catalog_assets
 import public_harness_runtime_assets as runtime_assets
+import workbuddy_node_tools as node_tools
 class ClientPackagingTests(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name).resolve();self.assets=self.root/'assets';self.assets.mkdir();self.code=self.root/'code';self.code.mkdir()
@@ -97,10 +99,10 @@ class WorkBuddyNodeDeclarationTests(unittest.TestCase):
         path.write_bytes(value)
         return path
 
-    def build(self, name):
+    def build(self, name, **options):
         result = self.root / name
         b.build_client(self.packaging.parent, self.assets, self.runtime, result, 'a' * 40,
-                       harness='workbuddy-node')
+                       harness='workbuddy-node', **options)
         return result
 
     def test_compact_output_uses_original_tree_fingerprints(self):
@@ -132,6 +134,51 @@ class WorkBuddyNodeDeclarationTests(unittest.TestCase):
         (installed / 'assets/harness.declarations.zip').unlink()
         with self.assertRaisesRegex(AssetError, 'NODE_RUNTIME_TREE_MISMATCH'):
             runtime_assets.verify_node_runtime_assets(installed / 'assets')
+
+    def test_executable_is_read_once_but_still_has_an_independent_pin(self):
+        with patch.object(catalog_assets, 'sha', wraps=sha) as tree_sha, \
+             patch.object(runtime_assets, 'sha', wraps=sha) as entry_sha:
+            verified = runtime_assets.verify_node_runtime_assets(self.assets)
+        self.assertEqual(tree_sha.call_args_list.count(unittest.mock.call(verified['host_node'])), 1)
+        entry_sha.assert_called_once_with(verified['product_config'])
+        version, pins = runtime_assets.NODE_RELEASES[runtime_assets.ADAPTER_ID]
+        mismatched = dict(pins, node_exe_sha256='0' * 64)
+        with patch.dict(runtime_assets.NODE_RELEASES, {runtime_assets.ADAPTER_ID: (version, mismatched)}):
+            with self.assertRaisesRegex(AssetError, 'TREE_FILE_PIN_MISMATCH'):
+                runtime_assets.verify_node_runtime_assets(self.assets)
+
+    def test_deferred_tools_are_verified_on_demand_and_in_the_client_archive(self):
+        host = b.NODE_EXE.removeprefix('node/')
+        startup = node_tools.tool_stubs() | {host: b'node'}
+
+        def manifest(files):
+            return catalog_assets.tree_manifest([
+                [name, len(data), hashlib.sha256(data).hexdigest()] for name, data in files.items()])
+
+        optional = f'{node_tools.HOST_FOLDER}/types/index.d.mts.map'
+        (self.assets / 'node/types/index.d.mts.map').unlink()
+        self.put(f'node/{optional}', b'map')
+        pins = b.NODE_ASSETS
+        with patch.dict(pins, {'node': tree_digest(self.assets / 'node')}), \
+             patch.object(node_tools, 'NODE_TOOLS_TREE', manifest({optional: b'map'})), \
+             patch.object(b, 'NODE_STARTUP_TREE', manifest(startup)), \
+             patch.object(runtime_assets, 'NODE_STARTUP_TREE', manifest(startup)):
+            output = self.build('deferred.zip', defer_node_tools=True)
+            installed = self.root / 'deferred'
+            with zipfile.ZipFile(output) as bundle:
+                self.assertNotIn('assets/node.declarations.zip', bundle.namelist())
+                bundle.extractall(installed)
+            assets = installed / 'assets'
+            runtime_assets.verify_node_runtime_assets(assets, verify_tools=True)
+            replacement = node_tools.tool_archive({optional: b'changed map'})
+            (assets / node_tools.TOOLS_ARCHIVE).write_bytes(replacement)
+            runtime_assets.verify_node_runtime_assets(assets)
+            with self.assertRaisesRegex(AssetError, 'NODE_TOOLS_TREE_MISMATCH'):
+                runtime_assets.verify_node_runtime_assets(assets, verify_tools=True)
+            modified = self.root / 'modified.zip'
+            self.replace_member(output, modified, 'assets/' + node_tools.TOOLS_ARCHIVE, replacement)
+            with self.assertRaisesRegex(AssetError, 'NODE_TOOLS_TREE_MISMATCH'):
+                b.verify_client(modified)
 
     def replace_member(self, original, target, key, data):
         with zipfile.ZipFile(original) as source, zipfile.ZipFile(target, 'x') as output:

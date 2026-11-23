@@ -414,6 +414,27 @@ class ProfileFixtureTests(unittest.TestCase):
         with self.assertRaises(storage.ProfileError):
             profile.begin_execution()
 
+    def test_node_environment_reuses_execution_transition_verification(self):
+        profile = self.confirmed_profile()
+        host = self.parent / 'node.exe'
+        environment = {'PATH': 'fixture'}
+        def build(host_node, *, node_runtime):
+            self.assertEqual(host_node, host)
+            self.assertTrue(node_runtime)
+            self.assertTrue(profile._execution_owner)
+            self.assertEqual(json.loads((profile.root / storage.MANIFEST).read_text())['state'],
+                             'execution_started')
+            return environment
+        with patch.object(profile, 'verify', wraps=profile.verify) as verify, \
+             patch.object(profile, '_build_environment', side_effect=build) as build_environment:
+            self.assertEqual(profile.begin_node_execution(host), environment)
+            self.assertEqual(verify.call_count, 2)
+            with self.assertRaises(storage.ProfileError):
+                profile.begin_node_execution(host)
+            build_environment.assert_called_once_with(host, node_runtime=True)
+        profile.finish_execution(cleanup_confirmed=True)
+        self.assertEqual(profile.state, 'authenticated_confirmed')
+
     def test_terminal_profiles_cannot_build_environment(self):
         profile = self.confirmed_profile()
         with self.assertRaises(storage.ProfileError):

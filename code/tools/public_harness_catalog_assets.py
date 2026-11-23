@@ -224,7 +224,7 @@ def tree_manifest(records):
     return {'sha256': digest, 'files': len(records), 'bytes': sum(record[1] for record in records)}
 
 
-def tree_digest(root, *, declarations=None, inline_maps=False):
+def tree_digest(root, *, declarations=None, inline_maps=False, file_pins=None):
     directory(root)
     records, count, total = [], 0, 0
     for current, dirs, files in os.walk(root, followlinks=False):
@@ -254,6 +254,10 @@ def tree_digest(root, *, declarations=None, inline_maps=False):
     if inline_maps or declarations is not None:
         records.extend(declarations or ())
         validate_inventory([(name, size, False) for name, size, _ in records])
+    if file_pins is not None:
+        found = {name: checksum for name, _, checksum in records if name in file_pins}
+        if found != file_pins:
+            raise AssetError('TREE_FILE_PIN_MISMATCH')
     return tree_manifest(records)
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

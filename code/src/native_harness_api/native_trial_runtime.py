@@ -148,9 +148,8 @@ class NativeTrialConfig(RuntimeConfig):
             begun = True  # Ambiguous durable state writes must also retain ownership.
             try:
                 with timed_stage('workbuddy.profile_prepare'):
-                    profile.begin_execution()
                     if self.workbuddy_node_adapter:
-                        env = profile.environment(assets['host_node'], node_runtime=True)
+                        env = profile.begin_node_execution(assets['host_node'])
                         trace_pipe = self.workbuddy_node_adapter == PIPE_ADAPTER_ID and trace_enabled()
                         if trace_pipe:
                             env['NATIVE_HARNESS_PIPE_TIMING'] = '1'
@@ -158,6 +157,7 @@ class NativeTrialConfig(RuntimeConfig):
                             supervised_acp_transport.SupervisedACPTransport(),
                             product_version=assets['product_version'], trace_pipe=trace_pipe)
                     else:
+                        profile.begin_execution()
                         env = profile.environment(assets['host_node'])
                         engine = public_sfe_owned_session.PublicSfeOwnedSession(
                             supervised_acp_transport.SupervisedACPTransport())

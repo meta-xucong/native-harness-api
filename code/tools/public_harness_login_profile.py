@@ -572,6 +572,12 @@ class ManagedProfile:
         self._execution_owner = True
 
     @_api
+    def begin_node_execution(self, host_node):
+        """Persist the execution marker and prepare the environment from its verified profile."""
+        self.begin_execution()
+        return self._build_environment(host_node, node_runtime=True)
+
+    @_api
     def finish_execution(self, *, cleanup_confirmed):
         """Only this handle's execution may settle; does not settle the Bridge task."""
         require(type(cleanup_confirmed) is bool and self._execution_owner and self.state == 'execution_started')
@@ -625,6 +631,9 @@ class ManagedProfile:
         require(self.state != 'execution_started' or self._execution_owner)
         require(self.state != 'recovery_started' or (node_runtime and self._recovery_owner))
         self.verify()
+        return self._build_environment(host_node, node_runtime=node_runtime)
+
+    def _build_environment(self, host_node, *, node_runtime):
         host_node = Path(host_node)
         require(host_node.is_absolute() and host_node.name.lower() == 'node.exe')
         _physical(host_node.parent, self._security)

@@ -88,7 +88,7 @@ def main(argv=None):
             verify_assets(root / 'assets')
         elif node_runtime:
             from public_harness_runtime_assets import verify_node_runtime_assets
-            verify_node_runtime_assets(root / 'assets')
+            verify_node_runtime_assets(root / 'assets', verify_tools=True)
         else:
             from public_harness_runtime_assets import verify_runtime_assets
             verify_runtime_assets(root / 'assets')

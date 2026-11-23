@@ -20,6 +20,7 @@ from public_harness_catalog_assets import (
 )
 from build import runtime_files, read_regular, digest
 from codex_assets import verify_assets as verify_codex_assets, TREE as CODEX_TREE
+from workbuddy_node_tools import HOST_ORIGINAL_NAMES, NODE_STARTUP_TREE, TOOLS_ARCHIVE, tool_archive, tool_stubs, tool_tree
 
 CODEX_TOOLS = ('codex_assets.py', 'codex_profile.py', 'codex_control_protocol.py', 'codex_login.py', 'codex_user_cli.py')
 CODEX_KIND = 'native-harness-windows-codex-client'
@@ -28,7 +29,7 @@ MANIFEST = 'CLIENT-MANIFEST.json'
 
 TOOLS = ('prepare_native_deployment.py', 'public_harness_preflight.py', 'public_harness_models.py', 'public_harness_login.py', 'public_harness_login_profile.py', 'public_harness_login_protocol.py',
          'public_harness_runtime_assets.py', 'public_harness_catalog_assets.py', 'public_harness_catalog_protocol.py',
-         'workbuddy_named_pipe.mjs')
+         'workbuddy_named_pipe.mjs', 'workbuddy_node_tool_entry.cjs', 'workbuddy_node_tools.py')
 PACKAGING = ('client.py', 'quick_start.py', 'Client.cmd', 'CLIENT-README.zh-CN.md', 'client-config.example.json')
 
 
@@ -71,8 +72,8 @@ def sources(code, revision, harness='workbuddy'):
     return {dest:root/path for path,dest in selected}
 
 
-def package_declarations(assets, files, payloads):
-    for tree in DECLARATION_TREES:
+def package_declarations(assets, files, payloads, *, trees=DECLARATION_TREES):
+    for tree in trees:
         name = declaration_archive_name(tree)
         archive = assets / name
         destination = 'assets/' + name
@@ -110,11 +111,53 @@ def package_source_maps(files, payloads):
                 del files[source_name], files[map_name]
 
 
-def build_client(code, assets, runtime_zip, output, revision, *, harness='workbuddy'):
+def split_node_payload(assets, files):
+    """Recover original Node records even when the input already packs maps."""
+    prefix = 'assets/node/'
+    optional = {}
+    for name in sorted(files):
+        if not name.startswith(prefix):
+            continue
+        relative = name[len(prefix):]
+        if relative in HOST_ORIGINAL_NAMES:
+            continue
+        content = read_regular(files.pop(name))
+        if relative.lower().endswith(JS_SUFFIXES):
+            content, mapping = split_source_map(relative, content)
+            if mapping is not None:
+                optional[relative + '.map'] = mapping
+        optional[relative] = content
+    declaration_archive = assets / declaration_archive_name('node')
+    if declaration_archive.is_file():
+        with zipfile.ZipFile(declaration_archive) as bundle:
+            optional.update((member.filename, bundle.read(member)) for member in bundle.infolist())
+    return optional
+
+
+def package_node_tools(assets, files, payloads, *, enabled):
+    archive = assets / TOOLS_ARCHIVE
+    destination = 'assets/' + TOOLS_ARCHIVE
+    if archive.is_file():
+        files[destination] = archive
+        return True
+    if not enabled:
+        return False
+    tools = tool_archive(split_node_payload(assets, files))
+    tool_tree(BytesIO(tools))
+    payloads[destination] = tools
+    payloads.update({'assets/node/' + name: script for name, script in tool_stubs().items()})
+    return True
+
+
+def build_client(code, assets, runtime_zip, output, revision, *, harness='workbuddy', defer_node_tools=False):
     code,assets,output = Path(code).resolve(),Path(assets),Path(output)
     if harness not in ('workbuddy', 'codex', 'workbuddy-node'): raise ValueError('Unknown harness')
-    {'codex': verify_codex_assets, 'workbuddy': verify_runtime_assets,
-     'workbuddy-node': verify_node_runtime_assets}[harness](assets)
+    if defer_node_tools and harness != 'workbuddy-node':
+        raise ValueError('Optional Node tools require WorkBuddy Node')
+    if harness == 'workbuddy-node':
+        verify_node_runtime_assets(assets, verify_tools=True)
+    else:
+        {'codex': verify_codex_assets, 'workbuddy': verify_runtime_assets}[harness](assets)
     files = sources(code,revision) if harness == 'workbuddy' else sources(code,revision,harness)
     if harness == 'workbuddy-node':
         for installed, source in ((NODE_ENTRY, 'workbuddy-node-entry.mjs'),
@@ -131,7 +174,8 @@ def build_client(code, assets, runtime_zip, output, revision, *, harness='workbu
                 files['assets/'+path.relative_to(assets).as_posix()] = path
     if harness != 'codex': files['assets/product.json'] = assets/'product.json'
     if harness == 'workbuddy-node':
-        package_declarations(assets, files, payloads)
+        tools_deferred = package_node_tools(assets, files, payloads, enabled=defer_node_tools)
+        package_declarations(assets, files, payloads, trees=('harness',) if tools_deferred else DECLARATION_TREES)
         package_source_maps(files, payloads)
     sizes = [(name,path.stat().st_size,False) for name,path in files.items()]
     sizes += [(name,len(data),False) for name,data in payloads.items()]
@@ -200,12 +244,16 @@ def verify_client(path):
         actual={}
         archives = {'assets/' + declaration_archive_name(tree): tree for tree in DECLARATION_TREES}
         packed = {}
+        tools = None
+        tool_name = 'assets/' + TOOLS_ARCHIVE
         inline_maps = {}
         inline_prefixes = tuple('assets/' + tree + '/' for name, tree in archives.items() if name in hashes)
         for name,expected in hashes.items():
             data=bundle.read(name)
             actual[name]=(len(data),digest(data))
             if actual[name][1] != expected:raise ValueError('Client member hash mismatch')
+            if harness == 'workbuddy-node' and name == tool_name:
+                tools = tool_tree(BytesIO(data))
             if harness == 'workbuddy-node' and name in archives:
                 if len(data) > MAX_FILE:
                     raise ValueError('Declaration archive too large')
@@ -232,6 +280,10 @@ def verify_client(path):
             if folder in packed:
                 records.extend(packed[folder])
                 validate_inventory([(name, size, False) for name, size, _ in records])
+            if folder == 'node' and tools is not None:
+                if folder in packed or tree_manifest(records) != NODE_STARTUP_TREE:
+                    raise ValueError('Archive startup Node asset mismatch')
+                records = [entry for entry in records if entry[0] in HOST_ORIGINAL_NAMES] + tools
             if tree_manifest(records)!=pin:raise ValueError('Archive runtime tree mismatch')
         if harness != 'codex':
             product_sha = NODE_ASSETS['product_sha256'] if harness == 'workbuddy-node' else OVERLAY_SHA
@@ -240,7 +292,7 @@ def verify_client(path):
         if harness == 'workbuddy-node' and (
                 actual.get('assets/' + NODE_EXE, (0, None))[1] != NODE_ASSETS['node_exe_sha256']
                 or any(name.startswith('assets/') and not name.startswith(('assets/node/', 'assets/harness/'))
-                       and name != 'assets/product.json' and name not in archives for name in actual)):
+                       and name not in ('assets/product.json', tool_name) and name not in archives for name in actual)):
             raise ValueError('Invalid Node asset layout')
     return manifest
 
@@ -250,5 +302,7 @@ if __name__=='__main__':
     p.add_argument('--assets-root',required=True);p.add_argument('--runtime-zip',required=True)
     p.add_argument('--output',required=True);p.add_argument('--source-revision',required=True)
     p.add_argument('--harness', choices=('workbuddy','codex','workbuddy-node'), default='workbuddy')
+    p.add_argument('--defer-node-tools', action='store_true')
     a=p.parse_args()
-    print(build_client(Path(__file__).resolve().parents[1],a.assets_root,a.runtime_zip,a.output,a.source_revision,harness=a.harness))
+    print(build_client(Path(__file__).resolve().parents[1],a.assets_root,a.runtime_zip,a.output,a.source_revision,
+                       harness=a.harness, defer_node_tools=a.defer_node_tools))
