@@ -2,7 +2,7 @@
 import argparse
 import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import sys
 import uuid
@@ -11,8 +11,8 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from native_harness_api.contracts import Binding, identifier, digest
 from native_harness_api.native_bindings import validate_bindings
-from native_harness_api.harness_registry import parse_targets, profile_path, WORKBUDDY_SFE
-from native_harness_api.workbuddy_node_assets import NODE_RELEASES
+from native_harness_api.harness_registry import parse_targets, profile_path
+from native_harness_api.text_adapters import TEXT_ADAPTERS
 from native_harness_api.bridge_client import origin
 from native_harness_api.native_facade_runtime import NativeFacadeConfig
 
@@ -23,6 +23,7 @@ V2_SPEC_KEYS = {"schema_version", "bridge_origin", "user_id", "api_key_id",
                 "windows_data_dir", "bridge_data_dir", "targets"}
 
 PROVIDER_SPEC_KEYS = (V2_SPEC_KEYS - {"user_id", "api_key_id"}) | {"ingress"}
+LEDGER_PORT = 18887
 
 
 def build_plan(spec, identities=None):
@@ -39,7 +40,7 @@ def build_plan(spec, identities=None):
     remote = spec['bridge_origin']; origin(remote)
     parsed = urlsplit(remote)
     if parsed.scheme != 'https' or not parsed.hostname or parsed.hostname in ('localhost', '127.0.0.1', '::1'):
-        raise ValueError('Windows requires a trusted reachable HTTPS Bridge origin')
+        raise ValueError('Windows requires a trusted reachable HTTPS Native node origin')
     if not provider:
         for key in ('user_id', 'api_key_id'):
             if type(spec[key]) is not int or not 0 < spec[key] < 2**63:
@@ -65,8 +66,9 @@ def build_plan(spec, identities=None):
                 if type(value) is not str or any(c in value for c in '<>'):
                     raise ValueError('Choose real model IDs, not placeholders')
     state = spec['bridge_data_dir']
-    if type(state) is not str or not state.startswith('/') or '..' in Path(state).parts or any(ord(c) < 32 for c in state):
-        raise ValueError('Explicit absolute Linux Bridge state path required')
+    if type(state) is not str or not state.startswith('/') or '..' in PurePosixPath(state).parts or any(ord(c) < 32 for c in state):
+        raise ValueError('Explicit absolute Linux Native state path required')
+    state = PurePosixPath(state)
     if identities is None:
         identities = {name: name+'-'+uuid.uuid4().hex for name in ('source','ledger','workspace','node','executor','binding')}
     if set(identities) != {'source','ledger','workspace','node','executor','binding'}:
@@ -86,7 +88,7 @@ def build_plan(spec, identities=None):
     common.update({'bindings':binding_wires} if multi else {'binding':binding_wires[0]})
     if v2:
         common['schema_version'] = 2
-    facade = dict(common, adapter='facade_only', port=8790)
+    facade = dict(common, adapter='facade_only', port=8790, bridge_url=f'https://localhost:{LEDGER_PORT}')
     if provider:
         facade.update(ingress='openai', wait_seconds=2700)
     NativeFacadeConfig.from_value(facade)
@@ -97,20 +99,21 @@ def build_plan(spec, identities=None):
                     execution_timeout=120, cleanup_timeout=10)
         if provider:
             workbuddy_timeouts = {t.binding.model_alias:2400 for t in targets
-                                  if t.recipe['adapter_id'] == WORKBUDDY_SFE or t.recipe['adapter_id'] in NODE_RELEASES}
+                                  if TEXT_ADAPTERS[t.recipe['adapter_id']].alias_prefix == 'workbuddy-'}
             if workbuddy_timeouts:
                 node['target_execution_timeouts'] = workbuddy_timeouts
     else:
         node = dict(common, adapter='public_sfe', assets_root=str(PureWindowsPath(spec['windows_bundle_root'])/'assets'),
                     profile_root=spec['windows_profile_root'], execution_timeout=120, cleanup_timeout=10)
-    bridge = {'data_dir':state, 'source_id':identities['source'], 'workspace_id':identities['workspace'],
-              'node_id':identities['node'], 'executor_instance':identities['executor'],
-              'host':'127.0.0.1', 'port':8787, 'dispatch_mode':'node_pull', 'enabled_profiles':['fake-image'],
-              'accepting_new_tasks':False, 'harness':{'ledger_instance':identities['ledger'], 'allowed_owners':[owner],
-              'bindings':binding_wires, 'accepting_new':False, 'execution_mode':mode}}
-    plan = {'bridge.json':bridge, 'facade.json':facade, 'windows-node.json':node,
+    ledger = {'schema_version': 1, 'database': str(state / 'ledger.sqlite'), 'port': LEDGER_PORT,
+              'tls_certfile': str(state / 'tls/ledger.crt'), 'tls_keyfile': str(state / 'tls/ledger.key'),
+              'harness': {'source_id': identities['source'], 'workspace_id': identities['workspace'],
+                          'ledger_instance': identities['ledger'], 'node_id': identities['node'],
+                          'executor_instance': identities['executor'], 'allowed_owners': [owner],
+                          'bindings': binding_wires, 'accepting_new': False, 'execution_mode': mode}}
+    plan = {'native-ledger.json':ledger, 'facade.json':facade, 'windows-node.json':node,
             'deployment-identities.json':{'schema_version':2 if v2 else 1, 'identities':identities, 'specification':spec,
-             'warning':'Preserve this identity set and the existing Bridge/Sub2API/Node ledgers. Never regenerate to retry an uncertain operation.'}}
+             'warning':'Preserve this identity set and the existing ledger and Node journal. Never regenerate to retry an uncertain operation.'}}
     if provider:
         plan['openai-provider.json'] = {
             'kind':'operator-setup-instructions-not-account-import',

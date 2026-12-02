@@ -18,14 +18,14 @@ class DeploymentTests(unittest.TestCase):
   self.ids={k:k+'-test' for k in ('source','ledger','workspace','node','executor','binding')}
   self.plan=build_plan(self.spec,self.ids)
  def test_exact_scope_in_all_configs(self):
-  bridge,facade,node,sub=(self.plan[n] for n in ('bridge.json','facade.json','windows-node.json','sub2api.native-harness.yaml'))
+  bridge,facade,node,sub=(self.plan[n] for n in ('native-ledger.json','facade.json','windows-node.json','sub2api.native-harness.yaml'))
   route=sub['gateway']['native_harness']['routes']['workbuddy-test']
   self.assertEqual(facade['owner'],['user-7','key-9']);self.assertEqual(bridge['harness']['allowed_owners'],[facade['owner']]);self.assertEqual(node['owner'],facade['owner'])
   for k in ('source','ledger_instance'):
    self.assertEqual(node[k],facade[k]);self.assertEqual(route[k],facade[k])
   for k,v in node['binding'].items():self.assertEqual(route[k],v)
   self.assertEqual(bridge['harness']['bindings'],[node['binding']])
-  self.assertFalse(bridge['accepting_new_tasks']);self.assertFalse(bridge['harness']['accepting_new']);self.assertFalse(facade['accepting_new']);self.assertFalse(sub['gateway']['native_harness']['accepting_new'])
+  self.assertFalse(bridge['harness']['accepting_new']);self.assertFalse(facade['accepting_new']);self.assertFalse(sub['gateway']['native_harness']['accepting_new'])
  def test_server_config_has_no_local_native_paths(self):
   data=self.plan['facade.json'];self.assertNotIn('assets_root',data);self.assertNotIn('profile_root',data)
   c=NativeFacadeConfig.from_value(data)

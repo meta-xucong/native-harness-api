@@ -1,17 +1,19 @@
 # 通用本机配置（v2）
 
-这是 `harness_local_trial` 配置生成接口，不是已通过真实账号验收的声明。WorkBuddy 和 Codex 共用一个 Node、一个 journal、一份证据库。原 `workbuddy_local_trial` 配置和生成入口保留不变。
+这是 `harness_local_trial` 配置生成接口。WorkBuddy 和 Codex 可以共用一个 Node、一个 journal、一份证据库。原 `workbuddy_local_trial` 运行配置继续兼容。
 
 ## 生成输入
 
 `prepare_native_deployment.py --spec specification.json --output new-configs` 接受以下精确字段：
 
 - `schema_version`: 整数 `2`。
-- `bridge_origin`: 该部署已有的可达 HTTPS Bridge origin。
+- `bridge_origin`: Windows 可达的 Native 节点 HTTPS origin，沿用原规格字段名。
 - `user_id`、`api_key_id`: Sub2API 实际用户/专用 Key 数字 ID。
-- `bridge_data_dir`: 已有 Linux Bridge 状态目录。
+- `bridge_data_dir`: Linux Native Ledger 状态目录，沿用原规格字段名。
 - `windows_data_dir`: 本执行资源原来的 Node control 目录。迁移时必须原样沿用，不能换目录解除未知任务。
 - `targets`: 1 至 32 个 `{recipe, binding, assets_root}` 对象。不同 Harness 不是不同 Node。
+
+普通 OpenAI Provider 规格把 `user_id`、`api_key_id` 替换为 `"ingress": "openai"`。向导和 [Provider 说明](OPENAI_PROVIDER.md) 使用这个形式，由 Sub2API 自己管理下游用户和 Key。
 
 普通 OpenAI Provider 新配置的 `windows-node.json` 会仅为 WorkBuddy target 生成 `target_execution_timeouts`，默认 2400 秒；Codex 及旧非 Provider 配置继续使用全局 `execution_timeout:120`。每个 WorkBuddy target 可在配置中单独调至最多3600秒。Facade 的普通 OpenAI 观察等待默认2700秒、最多7200秒；这是HTTP观察时间，不取消超时前已接受的任务。实时反馈沿用现有有界路径，快速快照会合并；当前 Native/Bridge 帧和事件上限不保证高频逐帧输出覆盖整个执行时限。
 
@@ -23,7 +25,7 @@
 
 ## 从旧部署迁移
 
-先停止旧 Node，保留 Bridge/Sub2API 状态和原 Node control 目录，再执行：
+先停止旧 Node，保留现有账本、Sub2API 状态和原 Node control 目录，再执行：
 
 ```text
 python tools/prepare_native_deployment.py --spec specification-v2.json --identities old-configs/deployment-identities.json --output new-configs
@@ -31,7 +33,7 @@ python tools/prepare_native_deployment.py --spec specification-v2.json --identit
 
 `--identities` 复用原 source、ledger、workspace、node、executor 等身份。新输出目录必须不存在；工具不会覆盖旧配置，不启动程序、不登录、不推理、不部署。所有准入开关仍关闭。仅更换模型或 Harness 时也不要重造这些部署身份。
 
-输出中的 `windows-node.json` 和 `deployment-identities.json` 包含本机路径及公开账户指纹，只留本机。只把 `bridge.json`、`facade.json`、`sub2api.native-harness.yaml` 分别交给对应服务器；这三份仅含 Binding，不含 profile 或账户指纹。旧 accepted 操作按原 journal/证据只读恢复，不能把它换一个 Harness 重跑。
+输出中的 `windows-node.json` 和 `deployment-identities.json` 留在本机。服务端使用 `native-ledger.json` 和 `facade.json`。普通 Provider 的 `openai-provider.json` 提供配置说明，旧专用入口的规格仍生成 `sub2api.native-harness.yaml`。这些服务端文件只接收模型 Binding，原 profile 与账号继续留在 Windows。已受理操作按原 journal 和证据恢复。旧账本的快照迁移另见 [Native Ledger](NATIVE_TASK_LEDGER.md)。
 
 ## 不手算 WorkBuddy target
 
@@ -63,3 +65,9 @@ WorkBuddy 与 Codex 下载包都包含两种适配器所需的轻量 Python 工�
 Codex 包默认 `Client.cmd` / `Client.cmd start` 使用电脑已有官方 CLI、同用户同 CODEX_HOME，只让官方程序读取原认证。初始化回读 home、账号与模型目录后由用户确认，直接生成 target 和默认不准入的匹配配置，不需手算 JSON。旧 `codex.app-server.v1` managed profile 不自动迁移；旧四字段 Binding 与 recipe 摘要保持原样。
 
 已有部署仍先选原 Node 配置，不先检查新登录/目录。新 CLI/home/账号改动形成新 binding，旧任务只读恢复，不换身份补跑。完整说明见 [Codex 客户端](../packaging/CODEX-CLIENT-README.zh-CN.md)。官方 App Server 认证不允许商业或托管服务，本地技术接入不构成404token商业转供许可。
+
+## 增加文本适配器
+
+新增厂商时，在 [文本适配器注册表](../src/native_harness_api/text_adapters.py) 注册稳定的 adapter ID、模型别名前缀、版本与资产标识，以及创建执行函数和结果转换函数的工厂。执行函数仅在 Node 侧接触官方 CLI 或 SDK，沿用本地执行证据和终态处理。为新适配器提供账号和模型发现入口，用官方模型 ID 生成现有配方与 Binding。
+
+Provider、Ledger 和 Sub2API 仍使用同一文本合同。回归应覆盖选模回读、流式正文和真实终态投影、断线后的同任务恢复，以及新配方下的旧任务兼容性。Codex 已接入注册表。Gemini 预留这个接入点，注册和验收完成后才发布其模型别名。

@@ -1,0 +1,22 @@
+[Unit]
+Description=Native Harness text task ledger
+After=network.target
+
+[Service]
+User=native-harness
+Group=native-harness
+WorkingDirectory=/opt/native-harness-api/code
+Environment=PYTHONPATH=/opt/native-harness-api/code/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/etc/native-harness/ledger.env
+ExecStart=/opt/native-harness-venv/bin/python -m native_harness_api.ledger_runtime --config /etc/native-harness/native-ledger.json
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/native-harness
+
+[Install]
+WantedBy=multi-user.target

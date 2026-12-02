@@ -163,6 +163,6 @@ class CodexWizardTests(unittest.TestCase):
         self.assertEqual(config.data_dir, self.profile.root / 'control')
         self.assertEqual(config.targets[0].recipe['adapter_id'], 'codex.user-cli.v1')
         node = json.loads(path.read_text(encoding='utf-8'))
-        bridge = json.loads((path.parent / 'bridge.json').read_text(encoding='utf-8'))
+        bridge = json.loads((path.parent / 'native-ledger.json').read_text(encoding='utf-8'))
         self.assertEqual(node['targets'][0]['binding'], bridge['harness']['bindings'][0])
         self.assertEqual(json.loads((self.root / 'launcher.json').read_text(encoding='utf-8'))['config'], str(path))

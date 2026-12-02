@@ -5,9 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "native-harness-api-prototype"
 version = "0.1.0a1"
-description = "P1a offline native-channel contract prototype; not a model API deployment"
+description = "Native text provider, local execution node, and independent task ledger"
 requires-python = ">=3.12"
 dependencies = []
+
+[project.optional-dependencies]
+server = ["pydantic==2.13.4"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

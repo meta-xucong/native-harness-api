@@ -20,6 +20,7 @@ from .contracts import (Binding, Identity, NodeOffer, MAX_RESULT_BYTES, PRE_PROM
                         pre_prompt_abort_result)
 from .errors import ChannelError
 from .stage_timing import timed_stage, trace_task
+from .text_adapters import TEXT_ALIAS_PREFIXES
 
 
 class NodeBusy(RuntimeError):
@@ -164,7 +165,7 @@ class NodePolicy:
                     raise ValueError()
                 # Revalidate even an object constructed through unsafe reflection.
                 Binding(**binding.wire())
-                if self.mode in {"workbuddy_local_trial", "harness_local_trial"} and (not binding.model_alias.startswith(("workbuddy-", "codex-") if self.mode == "harness_local_trial" else ("workbuddy-",)) or binding.native_model.startswith("fake-")):
+                if self.mode in {"workbuddy_local_trial", "harness_local_trial"} and (not binding.model_alias.startswith(TEXT_ALIAS_PREFIXES if self.mode == "harness_local_trial" else ("workbuddy-",)) or binding.native_model.startswith("fake-")):
                     raise ValueError()
             fingerprints = [digest(binding.wire()) for binding in self.bindings]
             if len(set(fingerprints)) != len(fingerprints):

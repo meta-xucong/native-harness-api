@@ -1,4 +1,4 @@
-"""Real Bridge/Facade sockets and journal, self-authored protocol fixtures only."""
+"""Native Ledger/Facade sockets and journal with synthetic protocol fixtures."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
@@ -9,26 +9,24 @@ import time
 import unittest
 from unittest.mock import patch
 
-from render_bridge.api import create_app
-from render_bridge.domain import BridgeStore, SourceScope
-from render_bridge.harness import HarnessConfig, HarnessBinding
-from render_bridge.node_api import NodeScope
 from native_harness_api.bridge_client import BridgeClient, NodeClient, HTTPTransport
 from native_harness_api.contracts import digest
 from native_harness_api.facade import Facade, Service
 from native_harness_api.errors import ChannelError
 from native_harness_api.harness_registry import binding_for
+from native_harness_api.ledger_contract import HarnessConfig, HarnessBinding
+from native_harness_api.ledger_http import LedgerHTTP
+from native_harness_api.ledger_store import NativeLedger
 from native_harness_api.node import Journal, NodePolicy, Runner
 from native_harness_api.public_sfe_adapter import DurableNativeAdapter, PENDING, project_workbuddy_node_result
 from native_harness_api.runtime import node_tick
 from test_multi_harness_runtime import target
 from test_multi_harness_slot import terminal
 from test_public_sfe_adapter import pre_prompt_timeout
-from test_real_bridge import bridge_server
-from tests.fakes.server import running
+from test_native_ledger_http import http_server
 
 
-class MultiHarnessBridgeTests(unittest.TestCase):
+class MultiHarnessLedgerTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack(); self.addCleanup(self.stack.close)
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
@@ -37,15 +35,13 @@ class MultiHarnessBridgeTests(unittest.TestCase):
         cfg = HarnessConfig(source_id='s',workspace_id='w',ledger_instance='l',node_id='n',executor_instance='e',
             allowed_owners=(('u','k'),),bindings=tuple(HarnessBinding(**b.wire()) for b in self.bindings),
             accepting_new=True,execution_mode='harness_local_trial')
-        self.store = BridgeStore(self.root/'bridge.sqlite',self.root/'artifacts',dispatch_mode='node_pull',harness=cfg)
-        app = create_app(store=self.store,source_tokens={'fixture-source-token':SourceScope('s','w')},
-            node_tokens={'fixture-node-token':NodeScope('s','w','n','e')})
-        url = self.stack.enter_context(bridge_server(app))
+        self.store = NativeLedger.initialize(self.root / 'ledger.sqlite', cfg)
+        url = self.stack.enter_context(http_server(LedgerHTTP(self.store, 'fixture-source-token', 'fixture-node-token')))
         bridge = BridgeClient(url,'fixture-source-token','l')
         self.service = Service('s',bridge,{b.model_alias:b for b in self.bindings},True,('u','k'))
         self.token = 'fixture-facade-token'
         self.facade = Facade({self.token:self.service},mode='harness_local_trial',wait_seconds=0)
-        self.http = HTTPTransport(self.stack.enter_context(running(self.facade)),self.token)
+        self.http = HTTPTransport(self.stack.enter_context(http_server(self.facade)),self.token)
         self.calls=[]; self.release=Event(); self.entered=Event(); self.unknown=False
         (self.root/'evidence').mkdir()
         def invoke_a(**kw):

@@ -1,8 +1,4 @@
-"""Real bounded HTTP transport for the proposed harness extension.
-
-Current Render Bridge main does not implement this extension. Missing capability
-negotiation is an error, never a switch to a local/fake ledger. No model clients.
-"""
+"""Bounded Native Ledger HTTP transport with the original bridge wire paths."""
 from __future__ import annotations
 import ipaddress
 import http.client

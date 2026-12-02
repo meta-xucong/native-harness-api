@@ -4,8 +4,9 @@ from functools import partial
 from pathlib import Path
 
 from .runtime import RuntimeConfig
-from .harness_registry import ExecutionTarget, parse_targets, WORKBUDDY_SFE
-from .workbuddy_node_assets import NODE_RELEASES, PIPE_ADAPTER_ID
+from .harness_registry import ExecutionTarget, parse_targets
+from .text_adapters import TEXT_ADAPTERS
+from .workbuddy_node_assets import PIPE_ADAPTER_ID
 from .bridge_client import BridgeClient, NodeClient
 from .facade import Facade, Service
 from .node import Journal, NodePolicy, Runner
@@ -75,7 +76,7 @@ class MultiHarnessConfig(RuntimeConfig):
         seen = set()
         for alias, value in self.target_execution_timeouts:
             target = targets.get(alias)
-            if (target is None or (target.recipe['adapter_id'] != WORKBUDDY_SFE and target.recipe['adapter_id'] not in NODE_RELEASES)
+            if (target is None or TEXT_ADAPTERS[target.recipe['adapter_id']].alias_prefix != 'workbuddy-'
                     or alias in seen or type(value) not in (int, float) or not 0 < value <= 3600):
                 raise ValueError('Invalid per-target execution timeout')
             seen.add(alias)
@@ -84,32 +85,11 @@ class MultiHarnessConfig(RuntimeConfig):
         target = next((t for t in self.targets if t.binding == binding), None)
         if target is None:
             raise ValueError('Frozen execution target is not configured')
-        recipe = target.recipe
-        adapter_id = recipe['adapter_id']
+        adapter = TEXT_ADAPTERS.get(target.recipe['adapter_id'])
+        if adapter is None:
+            raise ValueError('Unsupported native adapter')
         execution_timeout = dict(self.target_execution_timeouts).get(binding.model_alias, self.execution_timeout)
-        if adapter_id == WORKBUDDY_SFE or adapter_id in NODE_RELEASES:
-            from .native_trial_runtime import NativeTrialConfig
-            from .public_sfe_adapter import project_result, project_workbuddy_node_result
-            if resident is not None:
-                from .workbuddy_resident import project_resident_result
-                return partial(resident.invoke, execution_timeout=execution_timeout), project_resident_result
-            profile = Path(recipe['profile_path'])
-            native = NativeTrialConfig(
-                source=self.source, ledger_instance=self.ledger_instance,
-                bridge_url=self.bridge_url, binding=binding, owner=self.owner,
-                data_dir=profile / 'control', assets_root=Path(target.assets_root),
-                profile_root=profile, execution_timeout=execution_timeout,
-                cleanup_timeout=self.cleanup_timeout,
-                workbuddy_node_adapter=adapter_id if adapter_id in NODE_RELEASES else None,
-                expected_profile_id=recipe['profile_id'],
-                expected_account_fingerprint=recipe['account_fingerprint'])
-            return native.invoke, project_workbuddy_node_result if adapter_id in NODE_RELEASES else project_result
-        if recipe['adapter_id'] in ('codex.app-server.v1', 'codex.user-cli.v1'):
-            from .codex_trial_runtime import invoke
-            from .codex_session import project_result
-            return partial(invoke, target, execution_timeout=execution_timeout,
-                           cleanup_timeout=self.cleanup_timeout), project_result
-        raise ValueError('Unsupported native adapter')
+        return adapter.bind(self, target, execution_timeout, resident)
 
     def facade(self, environ=None):
         source = self.credential(self.source_token_env, environ)

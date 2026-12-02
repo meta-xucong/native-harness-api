@@ -124,13 +124,13 @@ class MultipleModelsTests(unittest.TestCase):
         fixture=test_native_deployment.DeploymentTests();fixture.setUp();spec=fixture.spec.copy();spec.pop('model_alias');spec.pop('native_model')
         spec['models']=[{'model_alias':b.model_alias,'native_model':b.native_model} for b in (A,B)]
         plan=build_plan(spec,fixture.ids);bindings=plan['windows-node.json']['bindings']
-        self.assertEqual(bindings,plan['facade.json']['bindings']);self.assertEqual(bindings,plan['bridge.json']['harness']['bindings'])
+        self.assertEqual(bindings,plan['facade.json']['bindings']);self.assertEqual(bindings,plan['native-ledger.json']['harness']['bindings'])
         routes=plan['sub2api.native-harness.yaml']['gateway']['native_harness']['routes']
         for b in bindings:
             self.assertEqual({k:routes[b['model_alias']][k] for k in b},b)
         spec['models'].reverse();reversed_plan=build_plan(spec,fixture.ids)
         self.assertEqual(list(reversed(bindings)),reversed_plan['windows-node.json']['bindings'])
-        self.assertFalse(plan['facade.json']['accepting_new']);self.assertFalse(plan['bridge.json']['harness']['accepting_new'])
+        self.assertFalse(plan['facade.json']['accepting_new']);self.assertFalse(plan['native-ledger.json']['harness']['accepting_new'])
     def test_preflight_requires_every_model(self):
         data={k:v for k,v in self.value.items() if k not in ('profile_root','assets_root')};data['adapter']='facade_only'
         config=NativeFacadeConfig.from_value(data)

@@ -1,11 +1,12 @@
 """Bounded model registry. Multiple aliases share one node/profile/slot."""
 from .contracts import Binding
+from .text_adapters import TEXT_ALIAS_PREFIXES
 
 MAX_BINDINGS = 32
 
 
 def validate_bindings(bindings, *, mode="workbuddy_local_trial"):
-    prefixes = ("workbuddy-", "codex-") if mode == "harness_local_trial" else ("workbuddy-",)
+    prefixes = TEXT_ALIAS_PREFIXES if mode == "harness_local_trial" else ("workbuddy-",)
     if type(bindings) is not tuple or not 1 <= len(bindings) <= MAX_BINDINGS:
         raise ValueError('One to 32 explicit bindings required')
     for binding in bindings:

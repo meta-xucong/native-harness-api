@@ -60,15 +60,23 @@ def serve(config, environment=None):
         yield server
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path)
-    parser.add_argument('--import-bridge', type=Path, metavar='BRIDGE_SNAPSHOT')
+    setup = parser.add_mutually_exclusive_group()
+    setup.add_argument('--initialize', action='store_true', help='Create a new empty ledger while admission is closed')
+    setup.add_argument('--import-bridge', type=Path, metavar='BRIDGE_SNAPSHOT')
     parser.add_argument('--journal-snapshot', type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if bool(args.import_bridge) != bool(args.journal_snapshot):
         parser.error('Import requires both SQLite snapshots')
     config = LedgerRuntimeConfig.load(args.config)
+    if args.initialize:
+        if config.harness.accepting_new:
+            parser.error('Close admission before initializing a new ledger')
+        NativeLedger.initialize(config.database, config.harness)
+        print('Native ledger initialized. Admission closed.')
+        return
     if args.import_bridge:
         migrate_settled(args.import_bridge, args.journal_snapshot, config.database, config.harness)
         print('Native ledger imported. Admission closed.')

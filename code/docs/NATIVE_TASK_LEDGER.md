@@ -8,6 +8,10 @@ Native 任务合同和事件事务来自同项目的 Render Bridge `c63479e135ac
 
 ## 导入和启动
 
+全新部署使用 [配置生成器](DEPLOYMENT_CHAIN.zh-CN.md) 得到 `native-ledger.json`，配置 TLS 后运行 `python -m native_harness_api.ledger_runtime --config path/to/native-ledger.json --initialize`。该命令要求准入关闭并新建空账本。随后用同一配置启动服务。已有账本直接启动，保持原部署身份及文件位置。
+
+### 从历史账本导入
+
 先关闭旧 Bridge 与 Provider 的新准入，核对 Node journal 的回执并停止原任务服务。用 SQLite backup 分别备份原本机隔离账本与 journal。配置包含 `schema_version: 1`、新数据库的绝对路径 `database`、端口、`tls_certfile`、`tls_keyfile` 和 `harness`。将原 `source_id`、`workspace_id`、`node_id`、`executor_instance` 与原 `harness` 配置放在同一个 `harness` 对象内，保留原 ledger、owner、binding，并设置 `accepting_new: false`。可以显式设置两个凭据的环境变量名 `source_token_env` 和 `node_token_env`。配置文件里只写变量名。
 
 ```powershell
