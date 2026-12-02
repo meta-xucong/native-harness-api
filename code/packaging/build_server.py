@@ -1,4 +1,4 @@
-"""Reproducible three-repository source handoff. Never builds images or deploys."""
+"""Build a reproducible server source package from one Native Harness commit."""
 import argparse
 import hashlib
 import json
@@ -7,9 +7,8 @@ import re
 import subprocess
 import zipfile
 
-LABELS=('native-harness-api','render-bridge','sub2api')
-# Omit known unsafe, unnecessary deployment notes BEFORE reading their blobs.
-EXCLUDED_PATHS={'native-harness-api':[], 'render-bridge':[], 'sub2api':['DEV_GUIDE.md']}
+ROOT_NAME = 'native-harness-api'
+KIND = 'native-harness-standalone-server-source'
 
 
 def git(root,*args,input=None):
@@ -17,7 +16,7 @@ def git(root,*args,input=None):
                           stdout=subprocess.PIPE,stderr=subprocess.PIPE).stdout
 
 
-def revision_files(root, revision, excluded=()):
+def revision_files(root, revision):
     if type(revision) is not str or re.fullmatch('[0-9a-f]{40}',revision) is None:
         raise ValueError('Full source commit required')
     if git(root,'cat-file','-t',revision).strip()!=b'commit':raise ValueError('Not a commit')
@@ -27,7 +26,6 @@ def revision_files(root, revision, excluded=()):
         if not line:continue
         metadata,name=line.split(b'\t',1);mode,kind,sha=metadata.decode('ascii').split()
         name=name.decode('utf-8')
-        if name in excluded:continue
         parts=PurePosixPath(name).parts
         if (mode not in ('100644','100755') or kind!='blob' or not parts or name.startswith('/')
                 or '\\' in name or any(p in ('.','..','.git') for p in parts) or any(ord(c)<32 for c in name)):
@@ -59,24 +57,18 @@ def revision_files(root, revision, excluded=()):
     return files
 
 
-def build_server(repositories, output):
-    if set(repositories)!=set(LABELS):raise ValueError('All three fixed repositories required')
-    files={};revisions={}
-    for label in LABELS:
-        root,revision=repositories[label];revisions[label]=revision
-        for name,item in revision_files(root,revision,EXCLUDED_PATHS[label]).items():files[label+'/'+name]=item
-    manifest={'format':1,'kind':'native-harness-three-repository-source','revisions':revisions,
-              'windows_client_source_revision':revisions['native-harness-api'],
-              'deployment':'NOT_RUN','real_account_model':'NOT_RUN','excluded_paths':EXCLUDED_PATHS,
+def build_server(root, revision, output):
+    files = {f'{ROOT_NAME}/{name}': item for name, item in revision_files(root, revision).items()}
+    manifest={'format':2,'kind':KIND,'source_revision':revision,
+              'windows_client_source_revision':revision,
+              'deployment':'NOT_RUN','real_account_model':'NOT_RUN',
               'files':{name:{'sha256':hashlib.sha256(content).hexdigest(),'mode':mode}
                        for name,(mode,content) in sorted(files.items())}}
-    readme='''# 配套服务器源码，不是已部署服务
+    readme='''# Native Harness 服务端源码
 
-三个文件夹均来自 SERVER-SOURCE-MANIFEST.json 的精确 Git 提交，不包含本机未提交文件、.git、原生 vendor 资产或用户 profile。原仓库许可证/蓝图/源码和测试分别保留。此为有明确排除清单的源码快照，不是无遗漏的 Git archive；manifest.excluded_paths 记录未读取、未打包的非必要安全敏感文档。
+本包只包含 Native Harness 的固定 Git 提交。部署入口见 native-harness-api/code/docs/DEPLOYMENT_CHAIN.zh-CN.md。生成配置后，先初始化新的 Native 账本，再启动账本服务和文本 Provider。Sub2API 使用普通 OpenAI / API Key 账号接入。
 
-从 native-harness-api/code/docs/DEPLOYMENT_CHAIN.zh-CN.md 开始。生成器是 native-harness-api/code/tools/prepare_native_deployment.py。Windows客户端 CLIENT-MANIFEST.json 的 source_revision 必须等于本包 windows_client_source_revision；不要混用不同版本。
-
-Render Bridge/Sub2API 使用本包对应源码自行构建，不用 upstream/latest 替代。不要直接覆盖既有 Render Bridge 图像账本或生产 Sub2API 配置/数据库。真实部署、TLS/容器可达性、真实用户认证及模型调用仍须分别验收。此源码包没有安装依赖、运行Docker、执行迁移或部署任何服务。
+核对 Windows 客户端 CLIENT-MANIFEST.json 的 source_revision 与本包 windows_client_source_revision。包内保留仓库许可证及源码；本机未提交的文件、账号凭据和 profile 不进入源码包。部署、认证与真实模型验收状态为 NOT_RUN。
 '''
     files['START-HERE.zh-CN.md']=(0o100644,readme.encode())
     manifest['files']['START-HERE.zh-CN.md']={'sha256':hashlib.sha256(readme.encode()).hexdigest(),'mode':0o100644}
@@ -96,7 +88,7 @@ def safe_name(name):
     if any(ord(c)<32 for c in name):raise ValueError('Unsafe source archive name')
     parts=name.split('/')
     if any(p in ('','.', '..') or p.casefold()=='.git' for p in parts):raise ValueError('Unsafe source path')
-    if name not in ('START-HERE.zh-CN.md','SERVER-SOURCE-MANIFEST.json') and (len(parts)<2 or parts[0] not in LABELS):
+    if name not in ('START-HERE.zh-CN.md','SERVER-SOURCE-MANIFEST.json') and (len(parts)<2 or parts[0]!=ROOT_NAME):
         raise ValueError('Unexpected archive root')
 
 
@@ -109,7 +101,7 @@ def verify_server(path):
             if (info.is_dir() or info.flag_bits&1 or info.external_attr&0x400
                     or info.external_attr>>16 not in (0o100644,0o100755) or info.file_size>64*1024*1024):
                 raise ValueError('Unsafe source archive member')
-        if len(infos)>60002 or sum(i.file_size for i in infos)>1536*1024*1024:raise ValueError('Archive budget exceeded')
+        if len(infos)>20002 or sum(i.file_size for i in infos)>512*1024*1024:raise ValueError('Archive budget exceeded')
         if archive.getinfo('SERVER-SOURCE-MANIFEST.json').file_size>8*1024*1024:raise ValueError('Manifest too large')
         def unique(pairs):
             result={}
@@ -118,20 +110,16 @@ def verify_server(path):
                 result[key]=value
             return result
         manifest=json.loads(archive.read('SERVER-SOURCE-MANIFEST.json'),object_pairs_hook=unique)
-        if (type(manifest) is not dict or set(manifest)!={'format','kind','revisions','windows_client_source_revision','deployment','real_account_model','excluded_paths','files'}
-                or type(manifest['format']) is not int or manifest['format']!=1
-                or manifest['kind']!='native-harness-three-repository-source'
+        if (type(manifest) is not dict or set(manifest)!={'format','kind','source_revision','windows_client_source_revision','deployment','real_account_model','files'}
+                or type(manifest['format']) is not int or manifest['format']!=2
+                or manifest['kind']!=KIND
                 or manifest['deployment']!='NOT_RUN' or manifest['real_account_model']!='NOT_RUN'
-                or type(manifest['revisions']) is not dict or set(manifest['revisions'])!=set(LABELS)
-                or any(type(v) is not str or re.fullmatch('[0-9a-f]{40}',v) is None for v in manifest['revisions'].values())
-                or manifest['windows_client_source_revision']!=manifest['revisions']['native-harness-api']
-                or manifest['excluded_paths']!=EXCLUDED_PATHS
+                or type(manifest['source_revision']) is not str or re.fullmatch('[0-9a-f]{40}',manifest['source_revision']) is None
+                or manifest['windows_client_source_revision']!=manifest['source_revision']
                 or type(manifest['files']) is not dict):
             raise ValueError('Invalid source manifest')
         if set(names)!=set(manifest['files'])|{'SERVER-SOURCE-MANIFEST.json'}:
             raise ValueError('Archive inventory mismatch')
-        for label,excluded in EXCLUDED_PATHS.items():
-            if any(label+'/'+name in names for name in excluded):raise ValueError('Excluded source file included')
         for name,record in manifest['files'].items():
             info=archive.getinfo(name)
             if (type(record) is not dict or set(record)!={'mode','sha256'}
@@ -144,10 +132,8 @@ def verify_server(path):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
-    for label in LABELS:
-        parser.add_argument('--'+label,required=True,type=Path)
-        parser.add_argument('--'+label+'-revision',required=True)
+    parser.add_argument('--native-harness-api', required=True, type=Path)
+    parser.add_argument('--native-harness-api-revision', required=True)
     parser.add_argument('--output',required=True,type=Path)
-    args=vars(parser.parse_args())
-    repos={label:(args[label.replace('-','_')],args[label.replace('-','_')+'_revision']) for label in LABELS}
-    print(build_server(repos,args['output']))
+    args = parser.parse_args()
+    print(build_server(args.native_harness_api, args.native_harness_api_revision, args.output))

@@ -1,6 +1,6 @@
 # 原生 Sub2API 普通 OpenAI 上游接入
 
-本入口只改 Native Harness。原生 Sub2API 无需专制分支、私有 header 或数据库扩展；Node、Bridge 单账本、WorkBuddy/Codex 原生执行保留。
+Sub2API 使用标准 OpenAI / API Key 账号。Native 自己运行 Provider、Ledger 和 Windows Node。生产部署入口见 [Native Harness 独立部署](DEPLOYMENT_CHAIN.zh-CN.md)。
 
 **范围：单可信资源域、单 Node 总槽 1、非收费试验。** 只支持一个 user 纯文本 message，非流式或标准 SSE，不是完整模型 API。真实账号、模型、用户部署与商业许可未验收。代码及测试状态见 [本次测试记录](OPENAI_PROVIDER_TESTS.md)；设计见 [蓝图](../../blueprint/NATIVE-OPENAI-PROVIDER-BLUEPRINT.md)。
 
@@ -9,7 +9,7 @@
 已有 `windows-node.json` 的用户继续选择原配置恢复，不重新登录/生成部署身份/删除 journal。新连接向导默认生成普通 provider，不再询问 Sub2API 用户或 Key 数字 ID。生成结果：
 
 - 本机保留 `windows-node.json` 与 `deployment-identities.json`，使用原 Node 单槽及任务目录。
-- 服务端配置 `bridge.json`、`facade.json`；`openai-provider.json` 是无秘密的操作说明，**不是 Sub2API 账号导入文件**。
+- 服务端配置 `native-ledger.json`、`facade.json`。`openai-provider.json` 是无秘密的操作说明。
 - 新 Facade 是 `ingress:"openai"`、默认 `wait_seconds:2700`（45 分钟，上限 7200 秒）；owner 是固定 provider 资源域，不是终端用户。新生成的 WorkBuddy target 执行上限默认为2400秒（40分钟，最大3600）；Codex和旧非Provider配置仍为120秒。缺省 ingress 的旧 Facade 仍走原私有合同及 10 秒默认等待。
 - 所有准入默认关闭。账号/官方资产/模型绑定由已有本机流程核验；生成文件不会部署、创建密钥或调用模型。
 
@@ -17,7 +17,7 @@
 
 ## 服务端配置
 
-使用当前 Native 源码及已审 Bridge `c63479e135ac49d7a25a1c0d261b647d16679dbe`。此版本包含 WorkBuddy 发送提示词前已确认停止的回执支持，可配合原生 Sub2API。
+使用本仓库 [Native Ledger](NATIVE_TASK_LEDGER.md) 和 Facade。首次部署从生成的 `native-ledger.json` 初始化空账本；已有部署用原账本启动。旧 Bridge 快照使用显式迁移命令读取。
 
 在服务的受控环境中配置原有 `NATIVE_BRIDGE_SOURCE_TOKEN` 和 `NATIVE_FACADE_TOKEN`，两者必须不同；Node 使用独立的 `NATIVE_BRIDGE_NODE_TOKEN`。工具不生成、保存、打印或复制密钥。
 
@@ -26,9 +26,9 @@ cd native-harness-api/code
 PYTHONPATH=src python -m native_harness_api.runtime facade --config /operator/path/facade.json
 ```
 
-配置示例为 `code/examples/openai-provider-facade.example.json`。必须复制自己已生成且三方一致的绑定，不把示例 model/binding 当成真实型号。Bridge 的 `accepting_new_tasks` 与 `harness.accepting_new`、Facade 的 `accepting_new` 由操作者在准备好后显式打开，Node 沿用原配置及本机授权。不要改 production/多槽限制。
+配置示例为 `code/examples/openai-provider-facade.example.json`。Provider、Ledger 和 Node 应使用同一份部署生成的模型绑定。准备就绪后显式开启 Ledger 的 `harness.accepting_new` 和 Facade 的 `accepting_new`，Node 沿用原配置及本机授权。
 
-Facade 只监听 `127.0.0.1:8790`。使用既有反向代理提供 HTTPS，流式时关闭代理缓冲。完整响应预算默认45分钟、允许配置至2小时；调用端和中间层必须维持连接覆盖该预算。流式空闲时 Provider 每15秒发注释保活，代理读取空闲超时需大于此间隔。观察预算到期只停止 HTTP 等待，不取消已经受理的任务。普通 Sub2API 不透传 `Idempotency-Key`，超时后不要直接重发；先查原任务，不能依靠换 key 恢复。**Sub2API 容器的 127.0.0.1 通常不是宿主机**，Base URL 必须从该容器可达。旧 `facade-sidecar.example.yaml` / 三仓源码包是专用渠道历史方案，不是本普通入口的必需配置。
+Facade 只监听 `127.0.0.1:8790`。用 [Native 反代片段](../deploy/native-harness.nginx.example.conf) 提供容器可达的 HTTPS，流式时关闭代理缓冲。完整响应预算默认 45 分钟，可配置至 2 小时。调用端和中间层应覆盖该预算，代理空闲超时须超过 15 秒的保活间隔。观察超时或断线后先查原任务；已受理任务仍按原授权收尾。普通 Sub2API 不透传 `Idempotency-Key`。
 
 ## 原生 Sub2API 管理界面
 

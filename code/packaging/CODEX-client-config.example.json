@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "bridge_origin": "https://your-authorized-bridge.example",
+  "bridge_origin": "https://your-authorized-native-node.example",
   "user_id": 1,
   "api_key_id": 1,
   "windows_data_dir": "C:/NativeHarnessState",

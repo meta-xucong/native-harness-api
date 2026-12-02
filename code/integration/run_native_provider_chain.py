@@ -1,6 +1,6 @@
-"""Pinned, unmodified Sub2API forwarder -> real Bridge/Provider -> FakeHarness.
+"""Pinned Sub2API forwarder -> Native Provider and Ledger -> FakeHarness.
 
-Run with Native src, Bridge src and integration/ on PYTHONPATH. No accounts,
+Run with Native src and integration/ on PYTHONPATH. No accounts,
 repositories of users/keys, billing database or real model are involved.
 """
 import argparse
@@ -13,35 +13,30 @@ import tempfile
 import threading
 
 UPSTREAM_SHA = '6b4b37db43443b5e88e424fe3c69602cc3810dfb'
-BRIDGE_SHA = 'c63479e135ac49d7a25a1c0d261b647d16679dbe'
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream', required=True, type=Path)
-    parser.add_argument('--bridge', required=True, type=Path)
     parser.add_argument('--go', default='go')
     args = parser.parse_args()
-    for repo, revision in ((args.upstream, UPSTREAM_SHA), (args.bridge, BRIDGE_SHA)):
-        actual = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
-        if actual != revision:
-            raise RuntimeError('Fixture requires the documented exact source revision')
-        if subprocess.check_output(['git', '-C', str(repo), 'status', '--porcelain'], text=True).strip():
-            raise RuntimeError('Upstream/Bridge fixture source must be unmodified')
+    upstream = ['git', '-C', str(args.upstream)]
+    actual = subprocess.check_output(upstream + ['rev-parse', 'HEAD'], text=True).strip()
+    if actual != UPSTREAM_SHA or subprocess.check_output(upstream + ['status', '--porcelain'], text=True).strip():
+        raise RuntimeError('Fixture requires the clean, pinned Sub2API checkout')
     # Fail rather than auto-install a compiler or quietly skip integration.
     subprocess.run([args.go, 'version'], check=True, timeout=15)
-    from render_bridge.api import create_app
-    from render_bridge.domain import BridgeStore, SourceScope
-    from render_bridge.harness import HarnessConfig, HarnessBinding
-    from render_bridge.node_api import NodeScope
     from native_harness_api.adapters import FakeHarness
     from native_harness_api.bridge_client import BridgeClient, NodeClient
     from native_harness_api.contracts import Binding
     from native_harness_api.facade import Service
+    from native_harness_api.ledger_contract import HarnessConfig, HarnessBinding
+    from native_harness_api.ledger_http import LedgerHTTP
+    from native_harness_api.ledger_store import NativeLedger
     from native_harness_api.node import Journal, NodePolicy, Runner
     from native_harness_api.openai_provider import OpenAIProvider
     from native_harness_api.runtime import node_tick
-    from test_real_bridge import bridge_server, facade_server
+    from test_native_ledger_http import http_server
 
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='native-provider-chain-')))
@@ -50,15 +45,13 @@ def main():
         cfg = HarnessConfig(source_id='fixture-source', workspace_id='fixture-workspace',
             ledger_instance='fixture-ledger', node_id='fixture-node', executor_instance='fixture-executor',
             allowed_owners=(owner,), bindings=(HarnessBinding(**binding.wire()),), accepting_new=True)
-        store = BridgeStore(root/'bridge.sqlite', root/'artifacts', dispatch_mode='node_pull', harness=cfg)
-        app = create_app(store=store,
-            source_tokens={'fixture-bridge-source-token': SourceScope('fixture-source', 'fixture-workspace')},
-            node_tokens={'fixture-bridge-node-token': NodeScope('fixture-source','fixture-workspace','fixture-node','fixture-executor')})
-        bridge_url = stack.enter_context(bridge_server(app))
+        store = NativeLedger.initialize(root / 'ledger.sqlite', cfg)
+        app = LedgerHTTP(store, 'fixture-bridge-source-token', 'fixture-bridge-node-token')
+        bridge_url = stack.enter_context(http_server(app))
         bridge = BridgeClient(bridge_url, 'fixture-bridge-source-token', 'fixture-ledger')
         service = Service('fixture-source', bridge, {binding.model_alias: binding}, True, owner)
         provider = OpenAIProvider({'fixture-native-provider-token': service}, mode='p1b_integration', wait_seconds=20, poll_seconds=.02)
-        provider_url = stack.enter_context(facade_server(provider))
+        provider_url = stack.enter_context(http_server(provider))
         fake = FakeHarness(root/'fake-native')
         runner = Runner(NodeClient(bridge_url, 'fixture-bridge-node-token'), Journal(root/'journal'), fake,
             policy=NodePolicy('fixture-source','fixture-ledger',frozenset({owner}),(binding,)))
@@ -88,7 +81,7 @@ def main():
             raise RuntimeError('Synthetic Node failed or did not stop')
         if fake.start_count != 2:
             raise AssertionError(f'Expected two independent native starts, got {fake.start_count}')
-        print('PASS: original Sub2API forwarder, real HTTP Bridge/Provider, 2 synthetic starts; no real account or billing')
+        print('PASS: original Sub2API forwarder, Native HTTP Ledger/Provider, 2 synthetic starts; no real account or billing')
 
 
 if __name__ == '__main__':

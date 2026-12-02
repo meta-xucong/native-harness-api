@@ -62,7 +62,7 @@ class QuickStartTests(unittest.TestCase):
 
     def test_interrupted_provider_plan_restores_without_legacy_gateway_file(self):
         folder = self.root / 'connection'; folder.mkdir()
-        for name in ('windows-node.json', 'bridge.json', 'facade.json', 'openai-provider.json', 'deployment-identities.json'):
+        for name in ('windows-node.json', 'native-ledger.json', 'facade.json', 'openai-provider.json', 'deployment-identities.json'):
             (folder / name).write_text('{}')
         with patch.object(q, 'load_node', return_value=self.config), patch.object(q, 'start_node', return_value=0) as run, patch.object(q, 'setup') as setup:
             self.assertEqual(q.main(self.root, []), 0)
@@ -155,5 +155,5 @@ class QuickStartTests(unittest.TestCase):
         self.assertEqual(config.data_dir, profile.root / 'control')
         self.assertEqual(config.targets[0].recipe['native_model'], 'native-fixture')
         node = json.loads(path.read_text(encoding='utf-8'))
-        bridge = json.loads((path.parent / 'bridge.json').read_text(encoding='utf-8'))
+        bridge = json.loads((path.parent / 'native-ledger.json').read_text(encoding='utf-8'))
         self.assertEqual(node['targets'][0]['binding'], bridge['harness']['bindings'][0])

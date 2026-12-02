@@ -21,7 +21,7 @@ class MultiDeploymentTests(unittest.TestCase):
 
     def test_one_route_identity_and_exact_binding_across_configs(self):
         plan=build_plan(self.spec,self.ids)
-        node=plan['windows-node.json'];facade=plan['facade.json'];bridge=plan['bridge.json']
+        node=plan['windows-node.json'];facade=plan['facade.json'];bridge=plan['native-ledger.json']
         sub=plan['sub2api.native-harness.yaml']['gateway']['native_harness']
         bindings=[t['binding'] for t in self.spec['targets']]
         self.assertEqual(node['data_dir'],r'c:\profiles\old-profile\control')
@@ -36,7 +36,7 @@ class MultiDeploymentTests(unittest.TestCase):
             self.assertEqual({k:route[k] for k in b},b)
             self.assertEqual(route['execution_mode'],'harness_local_trial')
             self.assertEqual(route['source'],self.ids['source'])
-        for name in ('facade.json','bridge.json','sub2api.native-harness.yaml'):
+        for name in ('facade.json','native-ledger.json','sub2api.native-harness.yaml'):
             serialized=json.dumps(plan[name])
             for private in ('profile_path','profile_id','account_fingerprint','assets_root','a'*64):
                 self.assertNotIn(private,serialized)

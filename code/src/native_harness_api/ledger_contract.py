@@ -10,6 +10,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError, model_validator
 
 from .errors import ChannelError
+from .text_adapters import TEXT_ALIAS_PREFIXES
 
 CONTRACT = 'harness.invoke.v1'
 MAX_REQUEST_BYTES = 65536
@@ -244,7 +245,7 @@ class HarnessConfig:
         if self.execution_mode not in {"synthetic", "workbuddy_local_trial", "harness_local_trial"}:
             raise ValueError("Unknown harness execution mode")
         trial = self.execution_mode in {"workbuddy_local_trial", "harness_local_trial"}
-        prefixes = ("workbuddy-", "codex-") if self.execution_mode == "harness_local_trial" else ("workbuddy-" if trial else "synthetic-")
+        prefixes = TEXT_ALIAS_PREFIXES if self.execution_mode == "harness_local_trial" else ("workbuddy-" if trial else "synthetic-")
         if trial and len(self.allowed_owners) != 1:
             raise ValueError("Local trial requires exactly one owner")
         for value in (self.source_id, self.workspace_id, self.ledger_instance, self.node_id, self.executor_instance):

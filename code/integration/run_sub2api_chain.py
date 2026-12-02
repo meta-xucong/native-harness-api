@@ -1,11 +1,11 @@
-"""Run the three-repository synthetic HTTP chain.
+"""Run the legacy Sub2API channel against Native's synthetic HTTP chain.
 
 Authentication lookup remains a fixture. Operation routing uses an in-memory
 fixture by default, or real PostgreSQL only with --disposable-postgres and an
 explicit operator-supplied disposable migrated DSN. No model/provider request,
 credential extraction or deployment occurs. --harness exercises the generic
 trial mode with a self-authored executor, NOT the named vendor runtime. Add
-code/tests and code/integration to PYTHONPATH along with both repositories src.
+code/tests, code/integration and code/src to PYTHONPATH.
 """
 from contextlib import ExitStack
 from pathlib import Path
@@ -16,17 +16,16 @@ import subprocess
 import tempfile
 import threading
 
-from render_bridge.api import create_app
-from render_bridge.domain import BridgeStore, SourceScope
-from render_bridge.harness import HarnessConfig, HarnessBinding
-from render_bridge.node_api import NodeScope
 from native_harness_api.adapters import FakeHarness
 from native_harness_api.bridge_client import BridgeClient, NodeClient
 from native_harness_api.contracts import Binding
 from native_harness_api.facade import Facade, Service
+from native_harness_api.ledger_contract import HarnessConfig, HarnessBinding
+from native_harness_api.ledger_http import LedgerHTTP
+from native_harness_api.ledger_store import NativeLedger
 from native_harness_api.node import Journal, NodePolicy, Runner
 from native_harness_api.runtime import node_tick
-from test_real_bridge import bridge_server, facade_server
+from test_native_ledger_http import http_server
 
 
 def run(backend: Path, go: Path, *, disposable_postgres=False, harness=None):
@@ -47,15 +46,13 @@ def run(backend: Path, go: Path, *, disposable_postgres=False, harness=None):
         config = HarnessConfig(source_id=source, workspace_id=workspace, ledger_instance=ledger,
             node_id=node, executor_instance=executor, allowed_owners=(("user-7", "key-9"),),
             bindings=(HarnessBinding(**binding.wire()),), accepting_new=True, execution_mode=mode)
-        store = BridgeStore(root / "bridge.sqlite", root / "artifacts", dispatch_mode="node_pull", harness=config)
-        app = create_app(store=store, source_tokens={source_token: SourceScope(source, workspace)},
-                         node_tokens={node_token: NodeScope(source, workspace, node, executor)})
-        bridge_url = stack.enter_context(bridge_server(app))
+        store = NativeLedger.initialize(root / "ledger.sqlite", config)
+        bridge_url = stack.enter_context(http_server(LedgerHTTP(store, source_token, node_token)))
         bridge = BridgeClient(bridge_url, source_token, ledger)
         bridge.capabilities()  # Fail closed if this isn't the typed extension.
         facade = Facade({facade_token: Service(source, bridge, {binding.model_alias: binding}, True, ("user-7", "key-9") if harness else None)},
                          mode="harness_local_trial" if harness else "p1b_integration", wait_seconds=0.2)
-        facade_url = stack.enter_context(facade_server(facade))
+        facade_url = stack.enter_context(http_server(facade))
         if harness:
             from native_harness_api.public_sfe_adapter import DurableNativeAdapter
             from test_multi_harness_slot import terminal

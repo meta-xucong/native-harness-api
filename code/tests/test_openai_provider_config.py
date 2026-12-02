@@ -25,25 +25,27 @@ class OpenAIProviderConfigTests(unittest.TestCase):
 
     def test_provider_plan_needs_no_sub2_identity_and_matches_existing_node_bridge(self):
         plan = build_plan(self.spec, self.ids)
-        self.assertEqual(set(plan), {'bridge.json', 'facade.json', 'windows-node.json',
+        self.assertEqual(set(plan), {'native-ledger.json', 'facade.json', 'windows-node.json',
                                     'openai-provider.json', 'deployment-identities.json'})
-        facade, node, bridge = [plan[n] for n in ('facade.json', 'windows-node.json', 'bridge.json')]
+        facade, node, ledger = [plan[n] for n in ('facade.json', 'windows-node.json', 'native-ledger.json')]
         self.assertEqual(facade['owner'], ['provider', self.ids['source']])
         self.assertEqual(node['owner'], facade['owner'])
-        self.assertEqual(bridge['harness']['allowed_owners'], [facade['owner']])
-        self.assertEqual(facade['bindings'], bridge['harness']['bindings'])
+        self.assertEqual(ledger['harness']['allowed_owners'], [facade['owner']])
+        self.assertEqual(facade['bindings'], ledger['harness']['bindings'])
+        self.assertEqual(node['bridge_url'], self.spec['bridge_origin'])
+        self.assertEqual(facade['bridge_url'], f"https://localhost:{ledger['port']}")
         self.assertEqual([t['binding'] for t in node['targets']], facade['bindings'])
         self.assertEqual(facade['ingress'], 'openai'); self.assertEqual(facade['wait_seconds'], 2700)
         self.assertNotIn('ingress', node)
         self.assertEqual(node['execution_timeout'], 120)
         self.assertEqual(node['target_execution_timeouts'], {'workbuddy-test': 2400})
         self.assertFalse(facade['accepting_new']); self.assertFalse(node['accepting_new'])
-        self.assertFalse(bridge['harness']['accepting_new']); self.assertFalse(bridge['accepting_new_tasks'])
+        self.assertFalse(ledger['harness']['accepting_new'])
         hints = plan['openai-provider.json']
         self.assertEqual(hints['extra'], {'openai_responses_mode': 'force_chat_completions'})
         self.assertEqual(hints['api_key_source_env'], 'NATIVE_FACADE_TOKEN'); self.assertNotIn('api_key', hints)
         self.assertEqual(set(hints['model_mapping']), {b['model_alias'] for b in facade['bindings']})
-        for name in ('bridge.json', 'facade.json', 'openai-provider.json'):
+        for name in ('native-ledger.json', 'facade.json', 'openai-provider.json'):
             text = json.dumps(plan[name])
             for private in ('profile_path', 'account_fingerprint', 'assets_root', 'a' * 64):
                 self.assertNotIn(private, text)
