@@ -43,8 +43,9 @@ Provider 继续只监听 IPv4 loopback；现有反向代理负责 TLS，容器�
 ## 3. 最小 API 合同
 
 - `GET /v1/models`：Bearer 鉴权，只列已配置、允许新准入的真实别名（fixture 用 synthetic 名）；标准 model 对象有 id/object/created/owned_by。
-- `POST /v1/chat/completions`：同一 Bearer 鉴权，不需要专制内部头。支持一个非空 `user` 纯文本 message，`n=1`，`stream` 缺省/false/true，忽略可选 user 字符串；继承请求/结果预算。
-- 接受 `stream_options: {include_usage: true|false}`；这是原生 Sub2API 流请求自动加入的字段，也可保留在同键 `stream:false` 恢复请求中，但不会产生真实用量。其他未知字段、system/developer、多轮、tools、图片/音频、采样参数明确 400，不能悄悄拼接/丢弃成伪模型语义。
+- `POST /v1/chat/completions`：同一 Bearer 鉴权，不需要专制内部头。支持一个非空 `user` 纯文本 message，内容可为字符串或一个无附加字段的 text 内容块。`n=1`，`stream` 缺省/false/true，忽略可选 user 字符串；继承请求/结果预算。
+- 接受 `stream_options: {include_usage: true|false}`；这是原生 Sub2API 流请求自动加入的字段，也可保留在同键 `stream:false` 恢复请求中，但不会产生真实用量。`tools: []` 表示未声明客户端工具。其他未知字段、system/developer、多轮、实际工具定义和工具控制、图片/音频、采样参数明确 400，不能悄悄拼接/丢弃成伪模型语义。
+- 普通入口分别识别 `max_tokens` 和 `max_completion_tokens`。缺省或 `null` 表示未指定预算。固定 Harness 无法保证单条 Chat Completion 的生成预算，任何有效的正整数预算都在建单前明确拒绝。参数错误和系统消息、历史消息、客户端工具的回归见 [普通 Provider 验收](../code/docs/OPENAI_PROVIDER_TESTS.md)。
 - `/v1/responses` 等未实现路由明确 404。不要用路由探测触发推理；Sub2API 用其现成 `extra.openai_responses_mode=force_chat_completions`。
 - 非流成功返回现有经过 native_completion/model_evidence 验证的 Chat Completion，输出为空/未确认/模型不符不成功。原生已执行工具不会变成远端 tool_calls。
 - HTTP 错误沿用 OpenAI 风格 `{error:{message,type,code,param?}}`。新入口等待到期/已受理的观察失败返回明确错误，不取消、不重新执行；客户端断线同样只停观察。

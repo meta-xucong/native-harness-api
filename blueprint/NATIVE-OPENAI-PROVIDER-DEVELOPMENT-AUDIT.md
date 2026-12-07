@@ -32,6 +32,13 @@
 6. 原生 forwarder fixture 实际运行状态必须在证据中标明。未具备 Go 时 NOT_RUN，待隔离 CI 后记录实际结果；不能拿 fork 或 Python 仿制网关替代原生代码证据。
 7. 旧 native 合同、旧向导恢复及现有 Windows 测试回归；不改真实账号、生产部署或第三方私有接口。
 
+## DSH 兼容增量复核
+
+- 核对固定包 `@tencent-ai/agent-harness@0.2.0-beta.16` 的 ACP v2 SDK schema。`PromptRequest` 声明 `sessionId`、`prompt` 和 `_meta`。`NewSessionRequest` 声明工作目录、附加目录、MCP 和 `_meta`。公开协议要求只设置会话已声明的配置项，未给出单轮输出预算或 Chat Completions 指令角色的映射。
+- 拒绝有效正数预算，避免忽略客户端限额。预算错误、客户端工具、系统指令和历史会话的诊断在账本读取之前返回。`null` 两种拼写与字段缺省具有相同执行摘要。普通 Provider 外的请求校验和恢复路径保持原合同。
+- 单个 `user` 的纯文本块可还原为原字符串，且 `tools: []` 等价于未声明客户端工具。回归检查相同幂等键、原文和空白保持一致。额外内容块属性、多个内容块、工具定义和工具控制继续拒绝。
+- 合成 Provider 和临时账本验证范围见 [回归说明](../code/docs/OPENAI_PROVIDER_TESTS.md)。
+
 ## 当前证据状态
 
 文档顺序已完成：蓝图 → 蓝图独审及修订 → 开发文档 → 本独审。

@@ -32,6 +32,42 @@ def normalize_provider_request(payload):
         if (not isinstance(options, dict) or set(options) - {"include_usage"}
                 or ("include_usage" in options and type(options["include_usage"]) is not bool)):
             raise ChannelError("INVALID_STREAM_OPTIONS", 400, param="stream_options")
+
+    limits = {}
+    for field in ("max_completion_tokens", "max_tokens"):
+        limit = value.pop(field, None)
+        if limit is None:
+            continue
+        if type(limit) is not int or limit < 1:
+            raise ChannelError("INVALID_OUTPUT_TOKEN_LIMIT", 400, param=field)
+        limits[field] = limit
+    if len(set(limits.values())) > 1:
+        raise ChannelError("CONFLICTING_OUTPUT_TOKEN_LIMITS", 400, param="max_completion_tokens")
+    if limits:
+        # The current Harness cannot enforce a per-completion token budget.
+        raise ChannelError("OUTPUT_TOKEN_LIMIT_UNSUPPORTED", 400, param=next(iter(limits)))
+
+    if value.get("tools") == []:
+        del value["tools"]  # An empty array declares no client tools.
+    for field in ("tools", "tool_choice", "parallel_tool_calls", "functions", "function_call"):
+        if field in value:
+            raise ChannelError("CLIENT_TOOLS_UNSUPPORTED", 400, param=field)
+    messages = value.get("messages")
+    if isinstance(messages, list):
+        for item in messages:
+            if not isinstance(item, dict):
+                continue
+            role = item.get("role")
+            if role in ("system", "developer"):
+                raise ChannelError("SYSTEM_MESSAGES_UNSUPPORTED", 400, param="messages")
+            if role in ("tool", "function") or {"tool_calls", "tool_call_id", "function_call"}.intersection(item):
+                raise ChannelError("CLIENT_TOOLS_UNSUPPORTED", 400, param="messages")
+            content = item.get("content")
+            if len(messages) == 1 and role == "user" and isinstance(content, list) and len(content) == 1:
+                part = content[0]
+                if isinstance(part, dict) and set(part) == {"type", "text"} and part["type"] == "text":
+                    value["messages"] = [dict(item, content=part["text"])]
+
     value["stream"] = False  # Observation preferences do not change execution.
     request = normalize_request(value)
     if len(request["messages"]) != 1 or request["messages"][0]["role"] != "user":
