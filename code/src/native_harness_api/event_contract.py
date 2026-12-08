@@ -3,6 +3,7 @@ import re
 from .contracts import (MAX_RESULT_BYTES, MAX_RESULT_WIRE_BYTES, canonical,
                         checked_task, completion, digest)
 from .errors import ChannelError
+from .workbuddy_tool_contract import TOOL_ERRORS
 
 SCHEMA_V1 = "native-events-v1"
 SCHEMA_V2 = "native-events-v2"
@@ -65,7 +66,7 @@ def project_events(page, task, identity, request_digest, frozen_binding, bridge,
                 invalid()
             if "stop_reason" in data:
                 if (not isinstance(data["stop_reason"], str)
-                        or data["stop_reason"] not in {"end_turn", "refusal", "cancelled", "_codebuddy.ai/error"}
+                        or data["stop_reason"] not in {"end_turn", "refusal", "cancelled", "max_tokens", "_codebuddy.ai/error"}
                         or data["state"] != "idle"):
                     invalid()
         elif kind == "task_status":
@@ -88,7 +89,7 @@ def project_events(page, task, identity, request_digest, frozen_binding, bridge,
                 data, kind = completion(final), "completion"
             except ChannelError as exc:
                 if exc.code not in {"RESULT_EXPIRED", "TASK_EXPIRED", "TASK_CANCELLED", "NATIVE_FAILED",
-                                    "NATIVE_EMPTY_RESULT", "NATIVE_MODEL_MISMATCH"}:
+                                    "NATIVE_EMPTY_RESULT", "NATIVE_MODEL_MISMATCH"} | TOOL_ERRORS:
                     raise
                 data, kind = {"code": exc.code, "status": exc.status}, "task_error"
         else:

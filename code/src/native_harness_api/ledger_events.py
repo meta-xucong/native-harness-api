@@ -40,7 +40,7 @@ class TextDelta(Strict):
 class NativeStatus(Strict):
     type: Literal['native_status']
     state: Literal['running','requires_action','idle','unknown']
-    stop_reason: Literal['end_turn','refusal','cancelled','_codebuddy.ai/error'] | None = None
+    stop_reason: Literal['end_turn','refusal','cancelled','max_tokens','_codebuddy.ai/error'] | None = None
     @model_validator(mode='after')
     def terminal_reason_requires_idle(self):
         if self.stop_reason is not None and self.state != 'idle':

@@ -5,6 +5,9 @@ import hashlib
 import json
 import re
 from .errors import ChannelError
+from .workbuddy_chat import MAX_REQUESTED_OUTPUT, OUTPUT_LIMIT_FIELD
+from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, TOOL_ERRORS, TOOL_REQUEST_FIELDS,
+                                    allow_client_tools, client_call_id, valid_parent, valid_tool_request)
 
 CONTRACT = "harness.invoke.v1"
 TASK_WAIT_MS = 2000
@@ -54,7 +57,7 @@ def parse_json(raw: bytes, maximum=MAX_REQUEST_BYTES):
 def normalize_request(value):
     if not isinstance(value, dict):
         raise ChannelError("INVALID_REQUEST", 400)
-    extra = set(value) - {"model", "messages", "stream", "n", "user"}
+    extra = set(value) - ({"model", "messages", "stream", "n", "user", OUTPUT_LIMIT_FIELD} | TOOL_REQUEST_FIELDS)
     if extra:
         raise ChannelError("UNSUPPORTED_PARAMETER", 400, param=sorted(extra)[0])
     model = identifier(value.get("model"), code="INVALID_MODEL")
@@ -81,6 +84,17 @@ def normalize_request(value):
     if normalized[-1]["role"] != "user":
         raise ChannelError("LAST_MESSAGE_MUST_BE_USER", 400)
     result = {"model": model, "messages": normalized, "stream": False, "n": 1}
+    if OUTPUT_LIMIT_FIELD in value:
+        limit = value[OUTPUT_LIMIT_FIELD]
+        if (not model.startswith("workbuddy-") or type(limit) is not int
+                or not 1 <= limit <= MAX_REQUESTED_OUTPUT):
+            raise ChannelError("INVALID_OUTPUT_TOKEN_LIMIT", 400, param=OUTPUT_LIMIT_FIELD)
+        result[OUTPUT_LIMIT_FIELD] = limit
+    for field, validate in ((TOOLS_FIELD, valid_tool_request), (PARENT_FIELD, valid_parent)):
+        if field in value:
+            if not model.startswith('workbuddy-') or not validate(value[field]):
+                raise ChannelError('INVALID_CLIENT_TOOL_CONTRACT', 400, param=field)
+            result[field] = value[field]
     if len(canonical(result).encode()) > MAX_REQUEST_BYTES:
         raise ChannelError("BODY_TOO_LARGE", 413)
     return result  # user is ignored and is not part of execution semantics/digest
@@ -187,13 +201,15 @@ def completion(task):
     if result["outcome"] == "failed":
         if result.get("code") == "TASK_EXPIRED":
             raise ChannelError("TASK_EXPIRED", 410, accepted=True)
+        if result.get('code') in TOOL_ERRORS:
+            raise ChannelError(result['code'], accepted=True)
         raise ChannelError("NATIVE_EMPTY_RESULT" if result.get("code") == "NATIVE_EMPTY_RESULT" else
                            "NATIVE_MODEL_MISMATCH" if result.get("code") == "MODEL_MISMATCH" else "NATIVE_FAILED", accepted=True)
     if result["outcome"] == "cancelled":
         raise ChannelError("TASK_CANCELLED", 409, accepted=True)
-    if (not isinstance(result.get("native_completion"), dict)
-            or set(result["native_completion"]) != {"confirmed"}
-            or result["native_completion"]["confirmed"] is not True):
+    native = result.get("native_completion")
+    if (not isinstance(native, dict) or native.get("confirmed") is not True
+            or native not in ({"confirmed": True}, {"confirmed": True, "stop_reason": "max_tokens"})):
         raise ChannelError("NATIVE_UNCONFIRMED_RESULT", accepted=True)
     try:
         binding = task["request"]["binding"]
@@ -201,7 +217,11 @@ def completion(task):
         if evidence.get("selected") != binding["native_model"] or evidence.get("reported") != binding["native_model"]:
             raise ChannelError("NATIVE_MODEL_MISMATCH", accepted=True)
         blocks = result["output_blocks"]
-        if not isinstance(blocks, list) or not blocks or len(blocks) > 32:
+        proposal = result.get('client_tool_call')
+        if proposal is not None and (blocks != [] or result.get('liveness') != 'stopped_confirmed'
+                or native != {'confirmed': True} or not allow_client_tools(task['request']['client_request'], proposal)):
+            raise ChannelError('NATIVE_INVALID_RESULT', accepted=True)
+        if not isinstance(blocks, list) or (not blocks and proposal is None) or len(blocks) > 32:
             raise ChannelError("NATIVE_EMPTY_RESULT", accepted=True)
         texts, refusals = [], []
         for block in blocks:
@@ -215,9 +235,14 @@ def completion(task):
         message = {"role": "assistant", "content": "".join(texts) or None}
         if refusals:
             message["refusal"] = "".join(refusals)
+        finish = 'length' if native.get('stop_reason') == 'max_tokens' else 'stop'
+        if proposal is not None:
+            message['tool_calls'] = [{'id': client_call_id(task['remote_task_id']), 'type': 'function',
+                'function': {'name': proposal['name'], 'arguments': canonical(proposal['arguments'])}}]
+            finish = 'tool_calls'
         response = {"id": "chatcmpl-" + task["remote_task_id"], "object": "chat.completion",
                     "created": task["created"], "model": binding["model_alias"],
-                    "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]}
+                    "choices": [{"index": 0, "message": message, "finish_reason": finish}]}
         usage = result.get("usage")
         if usage != {"state": "unknown"}:
             raise ChannelError("USAGE_NOT_SUPPORTED", accepted=True)  # measured usage is a later capability

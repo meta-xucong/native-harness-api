@@ -11,6 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, Strict
 
 from .errors import ChannelError
 from .text_adapters import TEXT_ALIAS_PREFIXES
+from .workbuddy_chat import MAX_REQUESTED_OUTPUT
+from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, allow_client_tools, valid_call,
+                                    valid_parent, valid_tool_request)
 
 CONTRACT = 'harness.invoke.v1'
 MAX_REQUEST_BYTES = 65536
@@ -82,11 +85,21 @@ class ClientRequest(Strict):
     messages: Annotated[list[Message], Field(min_length=1, max_length=64)]
     stream: StrictBool
     n: Annotated[StrictInt, Field(ge=1, le=1)]
+    workbuddy_max_output_tokens: Annotated[StrictInt, Field(ge=1, le=MAX_REQUESTED_OUTPUT)] | None = Field(
+        default=None, exclude_if=lambda limit: limit is None)
+    workbuddy_client_tools: dict | None = Field(default=None, exclude_if=lambda tools: tools is None)
+    workbuddy_tool_parent: dict | None = Field(default=None, exclude_if=lambda parent: parent is None)
 
     @model_validator(mode='after')
     def supported(self):
         if self.stream or self.messages[-1].role != 'user':
             raise ValueError('Unsupported request')
+        if ('workbuddy_max_output_tokens' in self.model_fields_set
+                and (self.workbuddy_max_output_tokens is None or not self.model.startswith('workbuddy-'))):
+            raise ValueError('Output limit requires WorkBuddy and a positive value')
+        for field, validate in ((TOOLS_FIELD, valid_tool_request), (PARENT_FIELD, valid_parent)):
+            if field in self.model_fields_set and (not self.model.startswith('workbuddy-') or not validate(getattr(self, field))):
+                raise ValueError('Invalid WorkBuddy client tool contract')
         return self
 
 
@@ -151,6 +164,7 @@ class Block(Strict):
 
 class NativeCompletion(Strict):
     confirmed: StrictBool
+    stop_reason: Literal['max_tokens'] | None = Field(default=None, exclude_if=lambda reason: reason is None)
 
     @model_validator(mode='after')
     def confirmed_native(self):
@@ -175,11 +189,17 @@ class HarnessResult(Strict):
     native_completion: NativeCompletion
     model_evidence: ModelEvidence
     usage: UnknownUsage
-    code: Literal['NATIVE_FAILED', 'MODEL_MISMATCH', 'NATIVE_EMPTY_RESULT'] | None = None
+    code: Literal['NATIVE_FAILED', 'MODEL_MISMATCH', 'NATIVE_EMPTY_RESULT',
+                  'CLIENT_TOOL_HANDOFF_MISSING', 'CLIENT_TOOL_HANDOFF_CONFLICT', 'CLIENT_TOOL_HANDOFF_INCOMPLETE',
+                  'CLIENT_TOOL_PERMISSION_DENIED'] | None = None
+    client_tool_call: dict | None = Field(default=None, exclude_if=lambda call: call is None)
 
     @model_validator(mode='after')
     def valid_terminal(self):
-        if self.outcome == 'succeeded' and (not self.output_blocks or self.code is not None):
+        if self.client_tool_call is not None and (not valid_call(self.client_tool_call) or self.output_blocks
+                or self.outcome != 'succeeded' or self.liveness != 'stopped_confirmed' or self.native_completion.stop_reason):
+            raise ValueError('Invalid client tool proposal')
+        if self.outcome == 'succeeded' and ((not self.output_blocks and self.client_tool_call is None) or self.code is not None):
             raise ValueError('Success requires genuine output')
         if self.outcome != 'failed' and self.code is not None:
             raise ValueError('Error code on nonfailure')
@@ -508,7 +528,10 @@ class HarnessMixin(HarnessEventsMixin):
                 _fail('harness_terminal_conflict', 409)
             if value is None:
                 _fail('invalid_harness_result', 422)
-            binding = json.loads(task['payload'])['request']['binding']
+            request = json.loads(task['payload'])['request']
+            binding = request['binding']
+            if result.get('client_tool_call') is not None and not allow_client_tools(request['client_request'], result['client_tool_call']):
+                _fail('harness_client_tool_mismatch', 409)
             if isinstance(value.result, PrePromptAbortResult):
                 # Receipt recovery follows the frozen binding even after route removal.
                 if not binding['model_alias'].startswith('workbuddy-'):

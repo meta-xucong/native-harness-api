@@ -33,7 +33,7 @@ def checked_event(event):
         if (not {'type', 'state'} <= set(event) <= {'type', 'state', 'stop_reason'} or
                 event['state'] not in ('running', 'requires_action', 'idle', 'unknown') or
                 ('stop_reason' in event and (event['state'] != 'idle' or event['stop_reason'] not in
-                 ('end_turn', 'refusal', 'cancelled', '_codebuddy.ai/error')))):
+                 ('end_turn', 'refusal', 'cancelled', 'max_tokens', '_codebuddy.ai/error')))):
             raise ValueError('LIVE_EVENT_INVALID')
     else:
         raise ValueError('LIVE_EVENT_INVALID')

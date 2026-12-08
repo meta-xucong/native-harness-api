@@ -8,11 +8,14 @@ import (
     "bytes"
     "context"
     "encoding/json"
+    "fmt"
     "io"
     "net/http"
     "net/http/httptest"
     "os"
+    "os/exec"
     "strings"
+    "sync"
     "testing"
     "time"
 
@@ -20,12 +23,15 @@ import (
     "github.com/gin-gonic/gin"
     "github.com/stretchr/testify/require"
     "github.com/tidwall/gjson"
+    "github.com/tidwall/sjson"
 )
 
 type nativeProviderHTTP struct {
     t *testing.T
     origin string
     calls int
+    workbuddy bool
+    seen []json.RawMessage
 }
 
 func (u *nativeProviderHTTP) Do(req *http.Request, proxy string, id int64, concurrency int) (*http.Response, error) {
@@ -40,7 +46,12 @@ func (u *nativeProviderHTTP) Do(req *http.Request, proxy string, id int64, concu
     body, err := io.ReadAll(req.Body)
     require.NoError(u.t, err)
     require.NoError(u.t, req.Body.Close())
-    require.Equal(u.t, "synthetic-basic", gjson.GetBytes(body, "model").String())
+    if u.workbuddy {
+        require.Contains(u.t, []string{"workbuddy-deepseek-v4.1-flash", "workbuddy-glm-5.3-flash"}, gjson.GetBytes(body, "model").String())
+        u.seen = append(u.seen, body)
+    } else {
+        require.Equal(u.t, "synthetic-basic", gjson.GetBytes(body, "model").String())
+    }
     if gjson.GetBytes(body, "stream").Bool() {
         require.True(u.t, gjson.GetBytes(body, "stream_options.include_usage").Bool())
     }
@@ -54,6 +65,123 @@ func (u *nativeProviderHTTP) Do(req *http.Request, proxy string, id int64, concu
 
 func (u *nativeProviderHTTP) DoWithTLS(req *http.Request, proxy string, id int64, concurrency int, _ *tlsfingerprint.Profile) (*http.Response,error) {
     return u.Do(req, proxy, id, concurrency)
+}
+
+type fixtureStream struct {
+    http.ResponseWriter
+    wire bytes.Buffer
+}
+
+func (w *fixtureStream) Write(frame []byte) (int, error) {
+    n, err := w.ResponseWriter.Write(frame)
+    w.wire.Write(frame[:n])
+    return n, err
+}
+
+func (w *fixtureStream) Flush() { w.ResponseWriter.(http.Flusher).Flush() }
+
+func (w *fixtureStream) done() bool {
+    for _, line := range strings.Split(w.wire.String(), "\n") {
+        if strings.TrimSuffix(line, "\r") == "data: [DONE]" {
+            return true
+        }
+    }
+    return false
+}
+
+func TestNativeWorkBuddyDSH(t *testing.T) {
+    origin, node, checkout := os.Getenv("NATIVE_PROVIDER_FIXTURE_ORIGIN"), os.Getenv("NATIVE_DSH_NODE"), os.Getenv("NATIVE_DSH_CHECKOUT")
+    require.True(t, strings.HasPrefix(origin, "http://127.0.0.1:"))
+    require.NotEmpty(t, node)
+    require.NotEmpty(t, checkout)
+    gin.SetMode(gin.TestMode)
+    upstream := &nativeProviderHTTP{t: t, origin: origin, workbuddy: true}
+    service := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+    account := rawChatCompletionsTestAccount()
+    account.Credentials["base_url"] = origin + "/v1"
+    account.Credentials["api_key"] = "fixture-native-provider-token"
+    account.Credentials["model_mapping"] = map[string]any{
+        "workbuddy-deepseek-v4.1-flash": "workbuddy-deepseek-v4.1-flash",
+        "workbuddy-glm-5.3-flash": "workbuddy-glm-5.3-flash",
+    }
+    account.Extra = map[string]any{"openai_responses_mode": "force_chat_completions"}
+
+    var streams []*fixtureStream
+    var streamsMu sync.Mutex
+    gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+        if req.Method != http.MethodPost || req.URL.Path != "/v1/chat/completions" {
+            http.NotFound(w, req)
+            return
+        }
+        body, err := io.ReadAll(req.Body)
+        if err != nil {
+            http.Error(w, "fixture body read failed", http.StatusBadRequest)
+            return
+        }
+        stream := &fixtureStream{ResponseWriter: w}
+        streamsMu.Lock()
+        streams = append(streams, stream)
+        streamsMu.Unlock()
+        c, _ := gin.CreateTestContext(stream)
+        c.Request = req
+        _, _ = service.ForwardAsChatCompletions(req.Context(), c, account, body, "", "")
+    }))
+    defer gateway.Close()
+    ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+    defer cancel()
+    fixture := "packages/llm/llm-pi-ai/tests/native_workbuddy.fixture.spec.ts"
+    invocation := exec.CommandContext(ctx, node, "node_modules/vitest/vitest.mjs", "run", fixture, "--maxWorkers", "1")
+    invocation.Dir = checkout
+    invocation.Env = append(os.Environ(), "NATIVE_DSH_FORWARDER_ORIGIN="+gateway.URL)
+    output, err := invocation.CombinedOutput()
+    t.Log(string(output))
+    require.NoError(t, err)
+    gateway.Close()
+    clientTools := os.Getenv("NATIVE_DSH_CLIENT_TOOLS") == "1"
+    if clientTools {
+        require.Len(t, upstream.seen, 5)
+        require.Len(t, streams, 5)
+        require.True(t, streams[2].done(), "first tool call SSE must end with [DONE]")
+        require.True(t, streams[3].done(), "same-ID continuation SSE must end with [DONE]")
+        require.False(t, streams[4].done(), "missing evidence must end with a refusal, not [DONE]")
+    } else {
+        require.Len(t, upstream.seen, 3)
+    }
+    require.Equal(t, int64(128000), gjson.GetBytes(upstream.seen[0], "max_completion_tokens").Int())
+    require.Equal(t, int64(4), gjson.GetBytes(upstream.seen[1], "max_tokens").Int())
+    require.Equal(t, "system", gjson.GetBytes(upstream.seen[1], "messages.0.role").String())
+    require.Equal(t, "fixture_tool", gjson.GetBytes(upstream.seen[2], "tools.0.function.name").String())
+    if clientTools {
+        continuation := upstream.seen[3]
+        history := gjson.GetBytes(continuation, "messages").Array()
+        require.Equal(t, "tool", history[len(history)-1].Get("role").String())
+        toolID := history[len(history)-1].Get("tool_call_id").String()
+        require.True(t, strings.HasPrefix(toolID, "call_native_task_"))
+        require.Equal(t, toolID, history[len(history)-2].Get("tool_calls.0.id").String())
+        replay, err := sjson.SetBytes(continuation, "stream", false)
+        require.NoError(t, err)
+        req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin + "/v1/chat/completions", bytes.NewReader(replay))
+        require.NoError(t, err)
+        req.Header.Set("Content-Type", "application/json")
+        req.Header.Set("Authorization", "Bearer fixture-native-provider-token")
+        res, err := http.DefaultClient.Do(req)
+        require.NoError(t, err)
+        defer res.Body.Close()
+        result, err := io.ReadAll(res.Body)
+        require.NoError(t, err)
+        require.Equal(t, http.StatusOK, res.StatusCode, string(result))
+        require.Equal(t, "42", gjson.GetBytes(result, "choices.0.message.content").String())
+        changed, err := sjson.SetBytes(replay, fmt.Sprintf("messages.%d.content", len(history)-1), "altered tool result")
+        require.NoError(t, err)
+        req, err = http.NewRequestWithContext(ctx, http.MethodPost, origin + "/v1/chat/completions", bytes.NewReader(changed))
+        require.NoError(t, err)
+        req.Header.Set("Content-Type", "application/json")
+        req.Header.Set("Authorization", "Bearer fixture-native-provider-token")
+        conflict, err := http.DefaultClient.Do(req)
+        require.NoError(t, err)
+        defer conflict.Body.Close()
+        require.Equal(t, http.StatusConflict, conflict.StatusCode)
+    }
 }
 
 func TestNativeProviderChain(t *testing.T) {

@@ -7,6 +7,8 @@ from .contracts import Identity, Binding, identifier, normalize_request, digest,
 from .errors import ChannelError
 from .http_server import bearer, single_header
 from .text_adapters import TEXT_ALIAS_PREFIXES
+from .workbuddy_chat import OUTPUT_LIMIT_FIELD
+from .workbuddy_tool_contract import TOOL_REQUEST_FIELDS
 
 
 @dataclass(frozen=True)
@@ -93,6 +95,10 @@ class Facade:
             # A nonzero cursor can only refer to a previously admitted task.
             if cursor:
                 admission = "false"
+        if isinstance(payload, dict):
+            private = ({OUTPUT_LIMIT_FIELD} | TOOL_REQUEST_FIELDS).intersection(payload)
+            if private:
+                raise ChannelError("UNSUPPORTED_PARAMETER", 400, param=sorted(private)[0])
         request = normalize_request(payload)
         request_digest = digest(request)
         task = service.bridge.lookup(identity.origin_key)

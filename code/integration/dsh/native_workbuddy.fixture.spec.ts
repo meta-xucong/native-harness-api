@@ -1,0 +1,99 @@
+import { afterEach, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import LlmRuntime, { createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
+import { resolveProfiles } from '../src/config.ts'
+import { assemble } from './assemble.ts'
+import { memoryAuth } from './auth-double.ts'
+import AgentRegistry from '@deepseek-ai/dsh-agent'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjections from '@deepseek-ai/dsh-session-projection'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import Tools, { defineTool } from '@deepseek-ai/dsh-tools'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+
+const context = new Context()
+afterEach(async () => { await context.fiber.dispose() })
+
+it('uses the stock DSH transport through a stock Sub2API forwarder and Native WorkBuddy', { timeout: 40000 }, async () => {
+  const origin = process.env.NATIVE_DSH_FORWARDER_ORIGIN ?? ''
+  expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:[1-9][0-9]*$/)
+  const provider = 'native-fixture'
+  const deepseek = 'workbuddy-deepseek-v4.1-flash'
+  const glm = 'workbuddy-glm-5.3-flash'
+  await context.plugin(LlmRuntime)
+  const profiles = resolveProfiles({
+    [provider]: { api: 'openai-completions', baseURL: origin + '/v1', models: [
+      { id: deepseek }, { id: glm, compat: { maxTokensField: 'max_tokens' } },
+    ] },
+  })
+  const dispose = context.llm.registerAdapter([provider], new PiAiAdapter({
+    profiles: () => profiles, resolveApiKey: () => Promise.resolve('fixture-sub2-user-token'), auth: memoryAuth(),
+  }))
+  const user = (text: string) => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+  try {
+    const plain = await assemble(context, { provider, model: deepseek, messages: [user('First isolated user prompt')] })
+    expect(plain.finish.kind).toBe('stop')
+    expect(plain.message.content).toEqual([{ type: 'text', text: 'Fixture first response' }])
+
+    const history = [createSystemMessage('Fixture system instruction'), user('First isolated user prompt'),
+      plain.message, user('Isolated follow-up')]
+    const limited = await assemble(context, { provider, model: glm, messages: history, maxTokens: 4 })
+    expect(limited.finish.kind).toBe('max-tokens')
+    expect(limited.message.content).toEqual([{ type: 'text', text: 'PONG' }])
+
+    if (process.env.NATIVE_DSH_CLIENT_TOOLS !== '1') {
+      const tools = [{ name: 'fixture_tool', description: 'Fixture', parameters: { type: 'object', properties: {} } }]
+      const external = await assemble(context, { provider, model: deepseek, messages: [user('Use fixture_tool')], tools })
+      expect(external.finish.kind).toBe('error')
+      expect(JSON.stringify(external.finish)).toContain('CLIENT_TOOLS_UNSUPPORTED')
+    } else {
+      await context.plugin(SessionStore)
+      await context.plugin(PersistedSessionDataService)
+      await context.plugin(SessionProjections)
+      await context.plugin(SystemPrompt)
+      await context.plugin(Tools)
+      await context.plugin(NativeToolRegistry)
+      await context.plugin(AgentRegistry)
+      await context.plugin(AgentLoop, { agents: [] })
+      let executions = 0
+      context.tools.register(defineTool({
+        name: 'fixture_tool', description: 'Read a deterministic fixture value.',
+        parameters: { a: { type: 'number' } },
+        output: { schema: { type: 'string' }, render: (_args, result) => [{ type: 'text', text: result }] },
+        execute: async (args) => { executions++; return String(40 + args.a) },
+      }))
+      const agent = await context.agentLoop.create(brandString<SessionId>('native-client-tool-fixture'), { provider, model: deepseek })
+      const idle = new Promise<void>((resolve) => {
+        const stop = context.on('agent/status', event => {
+          if (event.agent === agent && event.status === 'idle') { stop(); resolve() }
+        })
+      })
+      agent.followup(user('Call fixture_tool with a=2, then use its result'))
+      await idle
+      const events = agent.session.snapshotEvents()
+      const results = events.filter(event => event.type === 'tool/result')
+      const assistants = events.filter(event => event.type === 'assistant/message')
+      const call = assistants.flatMap(event => event.data.message.content).find(block => block.type === 'tool-call')
+      expect(executions).toBe(1)
+      expect(results).toHaveLength(1)
+      expect(call?.id).toMatch(/^call_native_task_[0-9a-f]{32}$/)
+      expect(results[0]?.data.message).toMatchObject({ toolCallId: call?.id, content: [{ type: 'text', text: '42' }], isError: false })
+      expect(assistants.at(-1)?.data.message.content).toEqual([{ type: 'text', text: '42' }])
+
+      const denied = await assemble(context, { provider, model: deepseek,
+        messages: [user('Request fixture_tool in the denial fixture')],
+        tools: [{ name: 'fixture_tool', description: 'Fixture', parameters: { type: 'object', properties: {} } }],
+      })
+      expect(denied.finish.kind).toBe('error')
+      expect(JSON.stringify(denied.finish)).toContain('CLIENT_TOOL_PERMISSION_DENIED')
+      expect(executions).toBe(1)
+    }
+  } finally {
+    dispose()
+  }
+})

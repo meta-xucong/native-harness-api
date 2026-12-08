@@ -74,9 +74,13 @@ class ReducerTests(unittest.TestCase):
         self.assertEqual(r.outcome,'indeterminate')
         r=self.make(max_bytes=32);r.update(chunk());self.assertEqual(r.outcome,'indeterminate')
     def test_terminal_reasons_and_empty(self):
-        for reason in ('max_tokens','max_turn_requests','future',None):
+        for reason in ('max_turn_requests','future',None):
             r=self.make();r.acknowledge(ack());r.update(chunk());r.update(terminal(reason));self.assertEqual(r.outcome,'indeterminate')
         r=self.make();r.acknowledge(ack());r.update(terminal());self.assertEqual(r.outcome,'indeterminate')
+        r=self.make();r.acknowledge(ack());r.update(chunk());r.update(terminal('max_tokens'))
+        self.assertEqual(r.outcome,'succeeded');self.assertEqual(r.evidence()['terminal_reason'],'max_tokens')
+        r=self.make();r.acknowledge(ack());r.update(terminal('max_tokens'))
+        self.assertEqual(r.outcome,'failed');self.assertEqual(r.evidence()['terminal_reason'],'max_tokens')
     def test_error_retry_and_terminal(self):
         r=self.make();r.acknowledge(ack());r.update(event(ERROR_UPDATE,error={'code':'execution_failed','message':'not exported'},willRetry=True))
         r.update(chunk());r.update(terminal());self.assertEqual(r.outcome,'succeeded')

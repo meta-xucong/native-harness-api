@@ -15,6 +15,7 @@ from .windows_job import WindowsJobError
 from .workbuddy_node_assets import PIPE_ADAPTER_ID
 from .workbuddy_node_session import WorkBuddyNodeOwnedSession, WorkBuddyRecoverySession, WorkBuddyWarmupSession
 from .workbuddy_sandbox_center import WorkBuddySandboxCenter
+from .workbuddy_chat import effective_output_limit, workbuddy_output_environment
 
 
 def project_resident_result(value, model):
@@ -38,6 +39,7 @@ class ResidentWorkBuddy:
         self.readers = []
         self.marked = self.ready = self.blocked = self.rotate = False
         self.relay_uncertain = False
+        self.max_output_tokens = None
 
     def _verify_assets(self):
         _tools()
@@ -94,6 +96,7 @@ class ResidentWorkBuddy:
             self.center = WorkBuddySandboxCenter()
             address = self.center.start([executable, relay, '--sandbox-center', launcher], workspace, env)
             env = {**env, 'SANDBOX_CENTER_IPC_ADDRESS': address}
+        env = workbuddy_output_environment(env, self.max_output_tokens)
         self.relay_env = {**env, 'NATIVE_HARNESS_RESIDENT_PIPE': name,
                           'NATIVE_HARNESS_RESIDENT_TOKEN_FILE': str(self.token_file)}
         self.relay_command = [executable, relay, '--connect-resident', launcher]
@@ -200,9 +203,14 @@ class ResidentWorkBuddy:
                       baseline_count=len(self.baseline))
 
     @contextmanager
-    def prepare_task(self):
+    def prepare_task(self, *, max_output_tokens=None):
         """Prepare an independent workspace before claiming the offer."""
         with timed_stage('workbuddy.task_preflight'):
+            limit = effective_output_limit(max_output_tokens)
+            if limit != self.max_output_tokens:
+                if not self.close():
+                    raise RuntimeError('RESIDENT_WORKBUDDY_CLEANUP_UNCONFIRMED')
+                self.max_output_tokens = limit
             self.prepare()
             with timed_stage('workbuddy.profile_workspace'):
                 workspaces = self.profile.execution_workspace()
@@ -218,10 +226,13 @@ class ResidentWorkBuddy:
         finally:
             self.task_workspace = None
 
-    def invoke(self, *, execution_timeout, model_id, messages, on_event=None, cancellation=None):
+    def invoke(self, *, execution_timeout, model_id, messages, on_event=None, cancellation=None, max_output_tokens=None,
+               mcp_handoff=None):
         workspace, self.task_workspace = self.task_workspace, None
         if not self.ready or workspace is None or len(messages) != 1 or messages[0]['role'] != 'user':
             raise ValueError('One bound user prompt and a ready listener are required')
+        if effective_output_limit(max_output_tokens) != self.max_output_tokens:
+            return {'stopped_before_relay': self.close()}
         try:
             idle = (self.host.census()[0] == self.baseline
                     and (self.center is None or self.center.healthy()))
@@ -244,7 +255,8 @@ class ResidentWorkBuddy:
                                 workspace=str(workspace), model_id=model_id, prompt=messages[0]['content'],
                                 expected_account_digest=self.profile.expected_account_digest,
                                 timeout=execution_timeout, cleanup_timeout=self.cleanup_timeout,
-                                cancellation=cancellation, on_event=on_event)
+                                cancellation=cancellation, on_event=on_event,
+                                **({} if mcp_handoff is None else {'mcp_handoff': mcp_handoff}))
             if self.center is not None and self.center.exited.is_set():
                 retirement = 'sandbox_center_lost'
                 result['fault'] = 'RESIDENT_WORKBUDDY_SANDBOX_CENTER_LOST'

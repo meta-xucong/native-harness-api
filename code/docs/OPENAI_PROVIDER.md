@@ -57,6 +57,28 @@ Facade 只监听 `127.0.0.1:8790`。用 [Native 反代片段](../deploy/native-h
 
 支持 n缺省或1；stream缺省/false返回JSON。未知参数、system/developer、多轮、tools、图片/音频、采样参数返回400，不静默忽略。`/v1/responses`为404。
 
+### WorkBuddy 文本兼容
+
+在使用固定 WorkBuddy Node Harness 的部署上，可在 Native `facade.json` 的普通 OpenAI 入口设置 `"workbuddy_chat": true`。升级 Facade、Native Ledger 和本机 Node 后再启用。原来的 404token 用户 Key、Sub2API 普通 Provider、WorkBuddy 登录及模型别名继续使用。
+
+- `max_tokens` 和 `max_completion_tokens` 接受正整数。两个字段同时给出不同值会拒绝。原值冻结在 Native 任务摘要内，本机按官方 `CODEBUDDY_CODE_MAX_OUTPUT_TOKENS` 设置进程级上限。固定包把该值钳在 100000 内，并与模型上限取较小值。它约束 WorkBuddy 的底层模型请求，不能当作包含多次内部调用或推理在内的整轮精确 Token 和扣费上限。 [WorkBuddy 官方环境变量](https://www.workbuddy.cn/docs/cli/env-vars)
+- 有效上限相同时，常驻模式继续复用同一个宿主。改变有效上限时，确认原宿主清理后再启动新宿主，然后领单。无上限请求沿用之前的默认行为。
+- WorkBuddy 确认原轮次因上限停止、有文本且进程清理成功时，JSON 和 SSE 返回 `finish_reason: "length"`。SSE 完成后发 `[DONE]`。上限终止但无文本时返回明确问题，缺失终态或清理证据仍按原规则处理。
+- 支持纯文本 `system`、`developer` 和多轮历史，将原消息内容和角色写入一次原生 prompt 的会话记录。WorkBuddy 自带规则仍生效，角色记录属于输入上下文。`store: false` 表示不用存储式 completion，Native 自身的任务记录仍照常保留。
+- 默认的文本兼容模式对客户端函数返回 `CLIENT_TOOLS_UNSUPPORTED`。需要 DSH 工具回合时，在同一 Native Facade 上另设 `"workbuddy_client_tools": true`。两项开关均为 Native 配置，使用原 WorkBuddy 登录、404token 用户 Key、Sub2API Provider 和模型映射。
+
+### WorkBuddy 客户端工具回合
+
+Native 通过 WorkBuddy 官方 ACP 的 `session/new.mcpServers` 挂接本机临时 MCP 服务。它公布本轮 DSH 的函数和参数 schema。WorkBuddy 的 `tools/call` 只登记提案并返回交接回执。原生轮次结束、会话关闭、进程清理和账本写入得到确认后，Provider 才返回带稳定 ID 的 `tool_calls`，由 DSH 执行工具。带工具目录的 SSE 将正文保留到终态，防止把 WorkBuddy 的内部交接回执当成用户答案。 [ACP 会话与 MCP](https://agentclientprotocol.com/protocol/v1/session-setup) · [MCP 工具协议](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+
+如果 WorkBuddy 发起 `session/request_permission`，Native 核对同一会话和官方轮次的完整 `tool_call_update` 通知。固定 beta.16 在该通知保留 `toolCallId`、`rawInput` 和工具全名，Native 也接受同样完整的 `tool_call`。调用 ID、临时 MCP 服务的完整工具名、已通过鉴权读取的目录和完整参数一致后，Native 才选择一次 `allow_once`。权限请求先到时最多等待 1 秒，等待期间 MCP 拒绝提案。已结束或证据冲突的工具调用无法再次授权。授权只允许 WorkBuddy 把提案送到本轮 Native 临时服务，DSH 仍负责实际执行。证据缺失、沙箱审批或只有永久选项时，Native 取消当前轮次。收到官方终态、关闭和进程清理证据后返回 `CLIENT_TOOL_PERMISSION_DENIED`，否则保留未知状态。 [WorkBuddy MCP 权限规则](https://www.workbuddy.cn/docs/cli/permissions#mcp-工具)
+
+固定 beta.16 也会在工具事件中使用 `DeferExecuteTool`，其 `rawInput` 为 `{toolName, params}`。同一调用 ID 的权限请求只包含内层参数。Native 只识别这个字段结构，并继续按该轮临时 MCP 服务的完整工具名和内层参数核对，外层调度工具本身不会取得权限。
+
+DSH 回传 `role: "tool"` 后，Native 以原模型、资源域、原调用 ID、函数名和参数核对已提交的工具提案。结果纳入后续 Native prompt，同一调用 ID 的相同续接内容复读同一个任务，改动内容返回冲突。Native 不执行 DSH 的函数。重复 MCP 提案共享一个结果，续接中的同名同参数提案不会再次发给 DSH。首次请求仍遵循普通 Sub2API 的观察和幂等边界，跨独立请求或客户端自行重跑无法保证去重。
+
+当前每轮向 DSH 交接一个普通函数，后续可继续发起不同函数。支持 `auto`、`none`、`required` 和指定函数。多个不同提案、缺少目录证据、以及无法证明终态的交接各有明确状态。`strict: true`、非函数工具和非文本工具结果未纳入这一合同。工具定义和历史也受原请求大小上限约束。WorkBuddy 原有本机工具和审批沿用既有规则。
+
 原生 Sub2API会自动加入 `stream_options.include_usage=true`，Native接受它，但真实完整用量仍unknown，**不会输出伪造的usage或零token**。从流式请求切换到同键 `stream:false` 权威恢复时，可以保留这一选项；Provider 忽略它并回读同一结果。Sub2API当前内部会把缺失计量记为零值；它不是Native测量证据，也不代表已具备准确计费。
 
 下游请求必须带`stream:true`才会获得SSE；请求`stream:false`仍返回JSON，Provider不会强制改变OpenAI响应形状。WorkBuddy 对尾部追加内容发 v2 `text_delta`，经 Bridge 增量事件页投影成标准`choices.delta`；发生更正时使用完整`text_snapshot`，仍执行前缀检查。事件到达后，Provider每250ms观察一次并输出；无新正文时最多每15秒发注释保活。它不是厂商原始token流。Native 每任务最多保存4096条、16 MiB事件，事件存储总量64 MiB；ACP读取最多65536帧/64 MiB，单帧262144字节；最终文本仍有262144 UTF-8字节上限。Native reducer避免每个小chunk反复拼接整段文本，事件泵会合并尚未发送的相邻增量。执行配置默认40分钟，上限60分钟；Provider默认观察45分钟，最大2小时。客户端断线或观察等待结束不会取消/重发任务，同一幂等键可只读恢复。上述都是明确的有限预算，不代表任意高频输出都保证持续30分钟。快照缩短/改写或最终不一致时返回`NATIVE_STREAM_REWRITE_REQUIRED`错误然后关闭，无finish_reason、usage或[DONE]。终态验证成功才输出stop与[DONE]。心跳/状态只在注释中，普通SDK可能不显示；工具审批仍在本机，不会自动放行。原生Sub2API可能追加截断错误，不应把EOF或临时文字当完整成功。

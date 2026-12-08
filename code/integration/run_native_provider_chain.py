@@ -9,21 +9,44 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 
 UPSTREAM_SHA = '6b4b37db43443b5e88e424fe3c69602cc3810dfb'
+DSH_SHA = 'da0d9842537f4ce472691d53ad9467eaa5a0b0a8'
+
+
+def require_clean(path, sha):
+    git = ['git', '-C', str(path)]
+    if (subprocess.check_output(git + ['rev-parse', 'HEAD'], text=True).strip() != sha
+            or subprocess.check_output(git + ['status', '--porcelain'], text=True).strip()):
+        raise RuntimeError('Fixture requires a clean, pinned upstream checkout')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--go', default='go')
+    parser.add_argument('--dsh', type=Path, help='Run the original DSH through the stock Sub2API forwarder and WorkBuddy fixture')
+    parser.add_argument('--node', type=Path, help='Node executable required with --dsh')
+    parser.add_argument('--client-tools', action='store_true', help='Run the stock DSH Agent Loop and the WorkBuddy MCP fixture')
     args = parser.parse_args()
-    upstream = ['git', '-C', str(args.upstream)]
-    actual = subprocess.check_output(upstream + ['rev-parse', 'HEAD'], text=True).strip()
-    if actual != UPSTREAM_SHA or subprocess.check_output(upstream + ['status', '--porcelain'], text=True).strip():
-        raise RuntimeError('Fixture requires the clean, pinned Sub2API checkout')
+    require_clean(args.upstream, UPSTREAM_SHA)
+    if (args.dsh is None) != (args.node is None):
+        parser.error('--dsh and --node are required together')
+    workbuddy = args.dsh is not None
+    if workbuddy:
+        require_clean(args.dsh, DSH_SHA)
+    if args.client_tools and not workbuddy:
+        parser.error('--client-tools requires --dsh and --node')
+
+    if args.client_tools:
+        sdk = [path for path in (args.dsh / 'node_modules/.pnpm').glob(
+            '@modelcontextprotocol+sdk@*/node_modules/@modelcontextprotocol/sdk')
+            if json.loads((path / 'package.json').read_text(encoding='utf-8')).get('version') == '1.31.0']
+        if len(sdk) != 1:
+            raise RuntimeError('Install the locked DSH dependencies first')
     # Fail rather than auto-install a compiler or quietly skip integration.
     subprocess.run([args.go, 'version'], check=True, timeout=15)
     from native_harness_api.adapters import FakeHarness
@@ -35,26 +58,64 @@ def main():
     from native_harness_api.ledger_store import NativeLedger
     from native_harness_api.node import Journal, NodePolicy, Runner
     from native_harness_api.openai_provider import OpenAIProvider
+    from native_harness_api.public_sfe_adapter import PublicSfeAdapter
     from native_harness_api.runtime import node_tick
+    from native_harness_api.supervised_acp_transport import SupervisedACPTransport
+    from native_harness_api.workbuddy_node_session import WorkBuddyNodeOwnedSession
+    from native_harness_api.workbuddy_chat import CLI_OUTPUT_ENV, workbuddy_output_environment
+    from test_ledger_multiple_models import synthetic_success
     from test_native_ledger_http import http_server
+    from test_public_sfe_owned_session import CHILD, SyntheticTransport, digest
 
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='native-provider-chain-')))
-        binding = Binding('fixture-binding', 1, 'synthetic-basic', 'fake-model')
+        if workbuddy:
+            bindings = (Binding('fixture-ds-binding', 1, 'workbuddy-deepseek-v4.1-flash', 'fixture-deepseek'),
+                        Binding('fixture-glm-binding', 1, 'workbuddy-glm-5.3-flash', 'fixture-glm'))
+        else:
+            bindings = (Binding('fixture-binding', 1, 'synthetic-basic', 'fake-model'),)
+        mode = 'harness_local_trial' if workbuddy else 'p1b_integration'
         owner = ('fixture-tenant', 'fixture-principal')
         cfg = HarnessConfig(source_id='fixture-source', workspace_id='fixture-workspace',
             ledger_instance='fixture-ledger', node_id='fixture-node', executor_instance='fixture-executor',
-            allowed_owners=(owner,), bindings=(HarnessBinding(**binding.wire()),), accepting_new=True)
+            allowed_owners=(owner,), bindings=tuple(HarnessBinding(**b.wire()) for b in bindings), accepting_new=True,
+            execution_mode='harness_local_trial' if workbuddy else 'synthetic')
         store = NativeLedger.initialize(root / 'ledger.sqlite', cfg)
         app = LedgerHTTP(store, 'fixture-bridge-source-token', 'fixture-bridge-node-token')
         bridge_url = stack.enter_context(http_server(app))
         bridge = BridgeClient(bridge_url, 'fixture-bridge-source-token', 'fixture-ledger')
-        service = Service('fixture-source', bridge, {binding.model_alias: binding}, True, owner)
-        provider = OpenAIProvider({'fixture-native-provider-token': service}, mode='p1b_integration', wait_seconds=20, poll_seconds=.02)
+        service = Service('fixture-source', bridge, {b.model_alias: b for b in bindings}, True, owner)
+        provider = OpenAIProvider({'fixture-native-provider-token': service}, mode=mode, wait_seconds=20, poll_seconds=.02,
+                                  workbuddy_chat=workbuddy, workbuddy_client_tools=args.client_tools)
         provider_url = stack.enter_context(http_server(provider))
-        fake = FakeHarness(root/'fake-native')
+        calls = []
+        if workbuddy:
+            def invoke(*, model_id, messages, max_output_tokens, on_event, cancellation, mcp_handoff=None):
+                effective = workbuddy_output_environment({}, max_output_tokens)[CLI_OUTPUT_ENV]
+                calls.append((model_id, effective, messages[0]['content']))
+                if mcp_handoff is not None:
+                    transport = SupervisedACPTransport() if os.name == 'nt' else SyntheticTransport()
+                    engine = WorkBuddyNodeOwnedSession(transport)
+                    env = {k: v for k, v in os.environ.items() if k.upper() in ('PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP')}
+                    env.update(SFE_FIXTURE_MODE='node_client_tool', NATIVE_FIXTURE_NODE=str(args.node.resolve()),
+                               NATIVE_FIXTURE_MCP_SDK=str((sdk[0] / 'dist/esm/client').resolve()))
+                    result = engine.run([sys.executable, '-u', str(CHILD.resolve())], root, env,
+                        workspace=str(root), model_id=model_id, prompt=messages[0]['content'], expected_account_digest=digest(),
+                        timeout=20, cleanup_timeout=6, on_event=on_event, cancellation=cancellation, mcp_handoff=mcp_handoff)
+                    if result['fault']:
+                        print(json.dumps({'fixture_fault': result['fault'], 'session': result['session']['failure_code']}), flush=True)
+                    return result
+                output, stop_reason = ('PONG', 'max_tokens') if effective == '4' else ('Fixture first response', 'end_turn')
+                on_event({'type': 'text_delta', 'text': output})
+                on_event({'type': 'native_status', 'state': 'idle', 'stop_reason': stop_reason})
+                result = synthetic_success()
+                result['session']['turn'].update(text=output, terminal_reason=stop_reason)
+                return result
+            fake = PublicSfeAdapter(root, bindings=bindings, invoke=invoke)
+        else:
+            fake = FakeHarness(root/'fake-native')
         runner = Runner(NodeClient(bridge_url, 'fixture-bridge-node-token'), Journal(root/'journal'), fake,
-            policy=NodePolicy('fixture-source','fixture-ledger',frozenset({owner}),(binding,)))
+            policy=NodePolicy('fixture-source','fixture-ledger',frozenset({owner}),bindings, mode=mode))
         node_tick(runner)  # Register availability before the first HTTP request.
         stop, faults = threading.Event(), []
         def work():
@@ -71,17 +132,44 @@ def main():
             fixture = Path(__file__).resolve().parent/'go/native_provider_chain_test.go'
             overlay.write_text(json.dumps({'Replace': {str(virtual): str(fixture)}}))
             env = dict(os.environ, NATIVE_PROVIDER_FIXTURE_ORIGIN=provider_url, GOTOOLCHAIN='local')
+            test_name = 'TestNativeProviderChain'
+            if workbuddy:
+                scenario = args.dsh / 'packages/llm/llm-pi-ai/tests/native_workbuddy.fixture.spec.ts'
+                with scenario.open('xb') as output:
+                    output.write((fixture.parent.parent / 'dsh' / scenario.name).read_bytes())
+                stack.callback(scenario.unlink)
+                env.update(NATIVE_DSH_NODE=str(args.node.resolve(strict=True)), NATIVE_DSH_CHECKOUT=str(args.dsh.resolve()))
+                env['NATIVE_DSH_CLIENT_TOOLS'] = str(int(args.client_tools))
+                test_name = 'TestNativeWorkBuddyDSH'
             subprocess.run([args.go, 'test', '-tags', 'unit', '-overlay', str(overlay),
-                            './internal/service', '-run', '^TestNativeProviderChain$', '-count=1', '-v'],
+                            './internal/service', '-run', f'^{test_name}$', '-count=1', '-v'],
                            cwd=args.upstream.resolve()/'backend', env=env, check=True, timeout=900)
         finally:
             stop.set()
             worker.join(10)
         if worker.is_alive() or faults:
             raise RuntimeError('Synthetic Node failed or did not stop')
-        if fake.start_count != 2:
-            raise AssertionError(f'Expected two independent native starts, got {fake.start_count}')
-        print('PASS: original Sub2API forwarder, Native HTTP Ledger/Provider, 2 synthetic starts; no real account or billing')
+        if workbuddy:
+            expected = [('fixture-deepseek', '100000'), ('fixture-glm', '4')]
+            if args.client_tools:
+                expected += [('fixture-deepseek', '100000')] * 3
+            assert [(call[0], call[1]) for call in calls] == expected, calls
+            assert calls[0][2] == 'First isolated user prompt'
+            history = json.loads(calls[1][2].split('\n', 1)[1])
+            assert [m['role'] for m in history] == ['system', 'user', 'assistant', 'user']
+            assert [m['content'] for m in history] == ['Fixture system instruction', 'First isolated user prompt',
+                                                       'Fixture first response', 'Isolated follow-up']
+            if args.client_tools:
+                result = json.loads(calls[3][2].split('\n', 1)[1])[-1]
+                assert result['role'] == 'tool' and result['content'] == '42'
+                assert store.capabilities(store.scope)['queue']['active_tasks'] == 0
+                print('PASS: stock DSH Agent Loop, one client tool execution, matching continuation, and terminal permission denial')
+            else:
+                print('PASS: stock DSH, stock Sub2API, Native HTTP Ledger/Provider, 2 simulated WorkBuddy starts')
+        else:
+            if fake.start_count != 2:
+                raise AssertionError(f'Expected two independent native starts, got {fake.start_count}')
+            print('PASS: original Sub2API forwarder, Native HTTP Ledger/Provider, 2 synthetic starts; no real account or billing')
 
 
 if __name__ == '__main__':

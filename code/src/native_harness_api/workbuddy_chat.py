@@ -1,0 +1,95 @@
+"""Chat Completions inputs with a documented WorkBuddy CLI representation."""
+
+from .errors import ChannelError
+from .workbuddy_tool_contract import MAX_ARGUMENT_BYTES, client_call_task, valid_call
+
+OUTPUT_LIMIT_FIELD = "workbuddy_max_output_tokens"
+MAX_REQUESTED_OUTPUT = 2**31 - 1
+CLI_OUTPUT_CEILING = 100_000
+CLI_OUTPUT_ENV = "CODEBUDDY_CODE_MAX_OUTPUT_TOKENS"
+
+
+def effective_output_limit(limit):
+    return None if limit is None else min(limit, CLI_OUTPUT_CEILING)
+
+
+def workbuddy_output_environment(environ, limit):
+    if limit is not None:
+        environ = {**environ, CLI_OUTPUT_ENV: str(effective_output_limit(limit))}
+    return environ
+
+
+def text_content(content, *, empty=False):
+    if isinstance(content, list):
+        if not content or any(not isinstance(p, dict) or set(p) != {"type", "text"}
+                              or p["type"] != "text" or not isinstance(p["text"], str) for p in content):
+            raise ChannelError("NON_TEXT_CONTENT_UNSUPPORTED", 400, param="messages")
+        content = "".join(p["text"] for p in content)
+    if not isinstance(content, str) or (not empty and not content.strip()):
+        raise ChannelError("INVALID_CONTENT", 400, param="messages")
+    return content
+
+
+def history_tool_call(item):
+    if (not isinstance(item, dict) or set(item) != {'id', 'type', 'function'} or item['type'] != 'function'
+            or not isinstance(item['id'], str) or not 1 <= len(item['id']) <= 128
+            or not isinstance(item['function'], dict) or set(item['function']) != {'name', 'arguments'}):
+        raise ChannelError('INVALID_TOOL_HISTORY', 400, param='messages')
+    fn = item['function']
+    if not isinstance(fn['arguments'], str) or len(fn['arguments'].encode()) > MAX_ARGUMENT_BYTES:
+        raise ChannelError('INVALID_TOOL_HISTORY', 400, param='messages')
+    from .contracts import parse_json
+
+    try:
+        call = {'name': fn['name'], 'arguments': parse_json(fn['arguments'].encode(), MAX_ARGUMENT_BYTES)}
+    except ChannelError:
+        raise ChannelError('INVALID_TOOL_HISTORY', 400, param='messages') from None
+    if not valid_call(call):
+        raise ChannelError('INVALID_TOOL_HISTORY', 400, param='messages')
+    return item['id'], call
+
+
+def text_history(messages, *, client_tools=False):
+    if not isinstance(messages, list) or not 1 <= len(messages) <= 64:
+        raise ChannelError("INVALID_MESSAGES", 400, param="messages")
+    history, pending, seen = [], {}, set()
+    parent = None
+    for message in messages:
+        if not isinstance(message, dict) or not {'role', 'content'} <= set(message):
+            raise ChannelError("INVALID_MESSAGE", 400, param="messages")
+        role, content = message["role"], message["content"]
+        if pending and role != 'tool':
+            raise ChannelError('INVALID_TOOL_HISTORY', 400, param='messages')
+        parent = None
+        if client_tools and role == 'assistant' and set(message) == {'role', 'content', 'tool_calls'}:
+            tools = message['tool_calls']
+            if not isinstance(tools, list) or not 1 <= len(tools) <= 64:
+                raise ChannelError('INVALID_TOOL_HISTORY', 400, param='messages')
+            for item in tools:
+                call_id, call = history_tool_call(item)
+                if call_id in seen:
+                    raise ChannelError('DUPLICATE_TOOL_HISTORY', 400, param='messages')
+                seen.add(call_id)
+                pending[call_id] = call
+            history.append({**message, 'content': None if content is None else text_content(content, empty=True)})
+            continue
+        if client_tools and role == 'tool' and set(message) == {'role', 'content', 'tool_call_id'}:
+            call_id = message['tool_call_id']
+            if not isinstance(call_id, str) or call_id not in pending:
+                raise ChannelError('INVALID_TOOL_HISTORY', 400, param='messages')
+            parent = {'id': call_id, 'call': pending.pop(call_id)}
+            history.append({**message, 'content': text_content(content, empty=True)})
+            continue
+        if set(message) != {'role', 'content'}:
+            raise ChannelError('INVALID_MESSAGE', 400, param='messages')
+        if type(role) is not str or role not in {"system", "developer", "user", "assistant"}:
+            raise ChannelError("ROLE_NOT_SUPPORTED", 400, param="messages")
+        history.append({"role": role, "content": text_content(content)})
+    if pending:
+        raise ChannelError('INVALID_TOOL_HISTORY', 400, param='messages')
+    if history[-1]["role"] == 'tool':
+        if client_call_task(parent['id']) is None:
+            raise ChannelError('UNKNOWN_CLIENT_TOOL_CALL', 400, param='messages')
+    elif history[-1]["role"] != "user":
+        raise ChannelError("LAST_MESSAGE_MUST_BE_USER", 400, param="messages")
+    return history, parent

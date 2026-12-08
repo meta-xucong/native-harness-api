@@ -20,6 +20,7 @@ from . import public_sfe_owned_session, supervised_acp_transport, workbuddy_node
 from .public_sfe_adapter import PublicSfeAdapter
 from .stage_timing import timed_stage, trace_enabled
 from .workbuddy_node_assets import PIPE_ADAPTER_ID
+from .workbuddy_chat import workbuddy_output_environment
 
 _QUARANTINED_PROFILES = []
 _QUARANTINED_ENGINES = []
@@ -118,7 +119,7 @@ class NativeTrialConfig(RuntimeConfig):
         adapter = PublicSfeAdapter(evidence_root, bindings=self.configured_bindings, invoke=self.invoke, event_horizon=self.execution_timeout)
         return Runner(client, journal, adapter, policy=policy)
 
-    def invoke(self, *, model_id, messages, on_event=None, cancellation=None):
+    def invoke(self, *, model_id, messages, on_event=None, cancellation=None, max_output_tokens=None, mcp_handoff=None):
         if model_id not in {b.native_model for b in self.configured_bindings} or len(messages) != 1 or messages[0]['role'] != 'user':
             raise ValueError('One bound user prompt required')
         with timed_stage('workbuddy.load_runtime'):
@@ -171,10 +172,11 @@ class NativeTrialConfig(RuntimeConfig):
                 with timed_stage('workbuddy.session_lifecycle'):
                     result = engine.run(
                         workbuddy_command(assets),
-                        workspace, env, workspace=str(workspace), model_id=model_id,
+                        workspace, workbuddy_output_environment(env, max_output_tokens), workspace=str(workspace), model_id=model_id,
                         prompt=messages[0]['content'], expected_account_digest=expected_account,
                         timeout=self.execution_timeout, cleanup_timeout=self.cleanup_timeout,
                         **({} if on_event is None else {'on_event': on_event}),
+                        **({} if mcp_handoff is None else {'mcp_handoff': mcp_handoff}),
                         **({} if cancellation is None else {'cancellation': cancellation}))
                 clean = result.get('cleanup_confirmed') is True
                 if self.workbuddy_node_adapter:

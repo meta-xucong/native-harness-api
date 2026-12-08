@@ -18,6 +18,8 @@ import sqlite3
 from .contracts import (Binding, Identity, NodeOffer, MAX_RESULT_BYTES, PRE_PROMPT_ABORTED,
                         canonical, checked_task, digest, identifier, normalize_request,
                         pre_prompt_abort_result)
+from .workbuddy_chat import OUTPUT_LIMIT_FIELD
+from .workbuddy_tool_contract import TOOL_ERRORS, allow_client_tools
 from .errors import ChannelError
 from .stage_timing import timed_stage, trace_task
 from .text_adapters import TEXT_ALIAS_PREFIXES
@@ -274,7 +276,7 @@ class Runner:
             raise ValueError('Invalid native outcome')
         if value.get('liveness') not in {'unknown', 'stopped_confirmed'}:
             raise ValueError('Terminal output does not establish liveness')
-        if value.get('native_completion') != {'confirmed': True}:
+        if value.get('native_completion') not in ({'confirmed': True}, {'confirmed': True, 'stop_reason': 'max_tokens'}):
             raise ValueError('Native completion not confirmed')
         # Strict true: Python dictionary equality would otherwise accept 1.
         if type(value['native_completion']['confirmed']) is not bool:
@@ -295,14 +297,21 @@ class Runner:
         if not isinstance(evidence, dict) or set(evidence) != {'selected', 'reported'}:
             raise ValueError('Invalid native model evidence')
         code = value.get('code')
+        proposal = value.get('client_tool_call')
+        if proposal is not None and (blocks or result['outcome'] != 'succeeded' or result['liveness'] != 'stopped_confirmed'
+                or result['native_completion'] != {'confirmed': True}
+                or not allow_client_tools(task['request']['client_request'], proposal)):
+            raise ValueError('Invalid WorkBuddy client tool proposal')
         if evidence['selected'] != expected or evidence['reported'] != expected:
             result.update(outcome='failed', output_blocks=[])
             code = 'MODEL_MISMATCH'
+        elif proposal is not None:
+            result['client_tool_call'] = proposal
         elif result['outcome'] == 'succeeded' and not any(b['text'].strip() for b in blocks):
             result.update(outcome='failed', output_blocks=[])
             code = 'NATIVE_EMPTY_RESULT'
         if result['outcome'] == 'failed':
-            result['code'] = code if code in {'MODEL_MISMATCH', 'NATIVE_EMPTY_RESULT'} else 'NATIVE_FAILED'
+            result['code'] = code if code in {'MODEL_MISMATCH', 'NATIVE_EMPTY_RESULT'} | TOOL_ERRORS else 'NATIVE_FAILED'
         return result
 
     def _observe(self, record, liveness='unknown', code='EXECUTION_UNCERTAIN'):
@@ -401,7 +410,8 @@ class Runner:
                 if self.resident is None:
                     return self._start_task(task, task_id, attempt_id)
                 try:
-                    with self.resident.prepare_task():
+                    limit = task['request']['client_request'].get(OUTPUT_LIMIT_FIELD)
+                    with self.resident.prepare_task(max_output_tokens=limit):
                         return self._start_task(task, task_id, attempt_id)
                 except Exception:
                     if report_readiness:

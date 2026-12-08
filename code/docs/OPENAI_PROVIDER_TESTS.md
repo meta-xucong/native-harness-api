@@ -1,5 +1,40 @@
 # 普通 Provider 回归
 
+## 2026-12-09 WorkBuddy MCP 工具回合
+
+字段级实机证据确认，WorkBuddy 先通过 `ToolSearch` 发现工具，再以 `DeferExecuteTool` 发布 `{toolName, params}` 快照。同一原生调用 ID 的权限请求只带 `params` 内容。离线正向夹具回放该封装，负向用例覆盖参数变化、未登记的 MCP 服务、本机内置工具、额外封装字段和同形异名工具。
+
+封装修复后的实机闭环通过。固定 `deepseek-v4.1-flash`，经本机原版 DSH Agent Loop 和原版 Sub2API 转发器完成两次原生请求。`allow_once` 一次，DSH 算术工具执行一次，同一调用 ID 回传 `42`，最终正文 `42`，两条成功流都有 `[DONE]`。两条任务均入账成功并确认清理。178 项权限及账本专项通过，合成串联通过。Windows 最终全量回归 1173 项，1166 项通过，7 项跳过。
+
+顺序修复回放按固定 `0.2.0-beta.16` 的 `tool_call_update` 投影字段合成完整待审批工具事件，覆盖事件先到、权限先到、提示词插入回执晚到、事件缺失与超过 1 秒后到达。隔离串联中的正向夹具先发送权限请求，随后发送同轮完整工具事件。原版 DSH 实际执行一次算术工具，沿用同一 ID 回传 `42` 并得到最终正文 `42`。原版 Sub2API 转发器的工具请求和同 ID 续接都记录了 SSE `[DONE]`。缺失事件的夹具触发有界拒绝，完成取消和清理，错误流没有 `[DONE]`，账本恢复空槽。
+
+顺序修复专项通过 177 项，Windows 全量回归 1172 项中通过 1165 项，跳过 7 项。全量使用标准 Python，测试子进程显式继承环境以保留 Windows 空 Git 配置值。合成 HTTP 幂等示例通过。随后进行的真实回合发现了上述转发器封装差异。
+
+以下为上一轮权限修复的记录，供比对测试场景。
+
+使用下文 WorkBuddy 适配回放的命令并加 `--client-tools`。原版 DSH Agent Loop 看到标准 `tool_calls` 后执行一个本机纯算术测试工具。模拟 WorkBuddy 子进程通过 Native 的 ACP 会话启动代码，使用锁定的 MCP TypeScript SDK `1.31.0` 发现并调用临时 MCP 服务。两个相同 `tools/call` 只形成一个提案。Native Ledger 记录同一个调用 ID，DSH 的真实工具注册执行体返回 `42`，后续模型输入收到该值并返回 `Native received client result 42`。
+
+模拟首轮先发固定 beta.16 形状的 `tool_call` 和 `session/request_permission`，收到 `allow_once` 后才发出 MCP 提案。权限专项回放覆盖未列目录、跨轮次、跨工具、子智能体、参数不符、沙箱元数据、永久权限选项、已经结束的工具调用及插入回执延迟。拒绝分支等待同一轮终态，清理证据缺失时保持未决。固定包 `lib/session/server-interactions.js` 的内存调用另外核对了请求形状和临时许可语义。这个测试没有启动账号会话或模型。
+
+本轮权限、会话、Provider 和账本专项共 172 项通过。原版 DSH 与 Sub2API 转发串联同时覆盖正常提案与无关 MCP 请求。无关请求收到 `CLIENT_TOOL_PERMISSION_DENIED`，原工具执行次数仍为一次，隔离账本恢复空槽。
+
+本机全量发现 1167 项，其中 7 项跳过。单进程运行时 8 个打包用例在临时 `git init` 处报错。已复现 Windows 测试清空并恢复环境时，空的 `GIT_CONFIG_VALUE_*` 会从隐式子进程环境丢失。打包和 Windows Job 分组在独立进程中复跑 59 项，58 项通过，1 项跳过。离线 HTTP 示例通过。
+
+重送同一工具结果时可用非流式读取原有回答，改动结果返回 409。模拟 WorkBuddy 在续接时再次提出同名同参数的已回答工具，MCP 拒绝该提案，DSH 实际执行体总计一次。工具账本结果依赖原生关闭、终态和清理，不把 MCP HTTP 回执当作任务结束。串联回归通过，另有 219 项 Native 专项通过。两份上游源码工作树复核干净。本项使用模拟 WorkBuddy，实际 WorkBuddy 账号、真实推理和 404token 部署留待单独验收。
+
+## 2026-12-08 WorkBuddy 适配隔离回放
+
+Native 基线 `2f68ff0e38b988e552bc9f337e8ba9b56ebd6c59`。原版 DSH `da0d9842537f4ce472691d53ad9467eaa5a0b0a8` 经固定原生 Sub2API 的 `ForwardAsChatCompletions`，通过真实回环 HTTP 接 Native Provider、临时 SQLite 账本和 WorkBuddy 协议夹具。仓库源码均保持原生，测试使用临时 Go overlay 和独立 DSH checkout 的临时测试文件，结束后清除该测试文件。
+
+```sh
+PYTHONPATH=src:.:tools:tests:integration python integration/run_native_provider_chain.py \
+  --upstream /path/to/sub2api --go /path/to/go --dsh /path/to/dsh --node /path/to/node
+```
+
+DSH 发出两个模型的真实格式请求，检查默认 `max_completion_tokens:128000`、显式 `max_tokens:4`、系统消息和历史、SSE 及 `length`。非空 `tools` 有明确错误回执且零建单。WorkBuddy 账号、实际模型用量和 404token 部署未运行。
+
+本机结果为专项 173 项通过、集成 26 项通过、两条原生 Sub2API 转发场景通过。离线示例确认一次执行和一致回放。另从固定 WorkBuddy CLI 包隔离运行其原生限额计算，验证 `128000 → 100000`、`4 → 4`、`8` 在模型上限 `4` 时得到 `4`。全量合跑出现既有临时仓库 `git init` 环境问题，对应打包模块与配置测试拆开运行 24 项通过。
+
 ## 当前运行命令
 
 在 `code/` 运行 Native 自有账本、HTTP Provider 与 FakeHarness 的隔离回归：

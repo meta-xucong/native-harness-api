@@ -4,6 +4,14 @@
 
 ## 1. 目标与覆盖关系
 
+2026-12-08 文本兼容增量沿用既有登录、Provider 和任务身份。`workbuddy_chat` 仅在普通入口为 WorkBuddy 启用。显式输出上限进入原任务摘要，按固定 CLI 的进程级设置执行。原生确认的 `max_tokens` 终态带 `length` 返回。纯文本角色和历史作为本机单次会话的输入，消息变更仍是新请求语义。旧账本记录和未启用时的入参合同保持兼容。已验证范围和 SDK 限制见 [接入说明](../code/docs/OPENAI_PROVIDER.md#workbuddy-文本兼容)。
+
+2026-12-09 工具兼容增量以 `workbuddy_client_tools` 单独准入。工具说明和后续关联键进入 Native 请求摘要。上游工具调用只来自与当轮会话绑定的 MCP 提案和已提交的本机清理证据，不能由 WorkBuddy 本机工具事件生成。DSH 所有实际工具执行保持在 DSH。后续种子由上一条已提交的工具调用 ID 决定，使用现有任务查找与结果观察，保留原有槽位和 journal。 [工具回合合同](../code/docs/OPENAI_PROVIDER.md#workbuddy-客户端工具回合)
+
+官方权限反向请求仅对本轮临时 MCP 服务中的已关联提案动作选择 `allow_once`。账本只在轮次终态、会话关闭和清理证据齐全后记录拒绝结果，原生本机工具继续使用原有审批边界。
+
+固定 beta.16 将完整工具调用投影为 `tool_call_update`。Native 按会话、官方轮次和工具调用 ID 关联完整快照，校验工具全名和参数。权限请求早到时最多等待 1 秒，证据缺失或过期则拒绝。等待期间临时 MCP 不接收提案。
+
 用户要求不再为接入 Native Harness 修改原生 Sub2API。Native 服务直接提供普通上游的 Base URL + API Key；保留已实现的 Node、Bridge 唯一执行账本、WorkBuddy 与 Codex Adapter。只修改 Native 仓库；本稿是对既有专用 X-Native / Sub2API 分支路径的显式替代入口，不修改或删除其旧任务恢复合同。
 
 新普通入口叫 `ingress: openai`，旧配置缺省仍是 `ingress: native`。新增配置生成及首次连接默认输出普通入口；已有 `windows-node.json` 优先原样恢复，不迁移旧账本，不自动改写旧部署。先蓝图、独立审计修订，再开发文档及审计，最后实现和分层验证。

@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from native_harness_api.workbuddy_resident import ResidentWorkBuddy, project_resident_result
+from native_harness_api.workbuddy_chat import CLI_OUTPUT_ENV
 from native_harness_api.node import Journal, Runner
 from native_harness_api.stage_timing import trace_task
 from native_harness_api.windows_job import WindowsJobError
@@ -100,6 +101,24 @@ class ResidentTests(unittest.TestCase):
         self.assertTrue(self.resident.close())
         self.profile.finish_execution.assert_called_once_with(cleanup_confirmed=True)
         self.assertFalse(token_file.exists())
+
+    def test_compatible_limits_share_the_same_effective_host(self):
+        self.resident.max_output_tokens = 100000
+        self.start()
+        self.assertEqual(self.host.start.call_args.args[2][CLI_OUTPUT_ENV], '100000')
+        with self.resident.prepare_task(max_output_tokens=128000):
+            self.assertEqual(self.resident.max_output_tokens, 100000)
+        self.host.start.assert_called_once()
+
+        def check_restart():
+            self.assertTrue(self.host.stdin.closed)
+            self.assertEqual(self.resident.max_output_tokens, 4)
+            self.assertFalse(self.resident.ready)
+            raise RuntimeError('fixture stops after verified rotation')
+
+        with patch.object(self.resident, 'prepare', side_effect=check_restart), self.assertRaisesRegex(RuntimeError, 'verified rotation'):
+            with self.resident.prepare_task(max_output_tokens=4):
+                self.fail('Work must wait for the restarted host')
 
     def use_center(self):
         address = 'center-address'

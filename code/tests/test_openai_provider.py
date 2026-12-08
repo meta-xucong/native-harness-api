@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from native_harness_api.contracts import MAX_RESULT_BYTES, Binding
 from native_harness_api.errors import ChannelError
 from native_harness_api.facade import Service
-from native_harness_api.openai_provider import OpenAIProvider
+from native_harness_api.openai_provider import OpenAIProvider, normalize_provider_request
 from tests.fakes.server import running
 from tests.test_contracts import request, task_result
 
@@ -195,6 +195,24 @@ class ProviderTests(unittest.TestCase):
         self.assertIn(result["id"], wire)
         self.assertIn("data: [DONE]", wire)
         self.assertEqual(self.bridge.submissions, 1)
+
+    def test_native_workbuddy_budget_is_frozen_across_observation_modes(self):
+        payload = dict(request(), model='workbuddy-test')
+        first, stream = normalize_provider_request(dict(payload, max_completion_tokens=8, stream=True), workbuddy_chat=True)
+        replay, _ = normalize_provider_request(dict(payload, max_tokens=8, store=False), workbuddy_chat=True)
+        changed, _ = normalize_provider_request(dict(payload, max_tokens=4), workbuddy_chat=True)
+        self.assertTrue(stream)
+        self.assertEqual(first, replay)
+        self.assertEqual(first['workbuddy_max_output_tokens'], 8)
+        self.assertNotEqual(first, changed)
+        for field, value, code in (
+            ('store', True, 'UNSUPPORTED_PARAMETER'),
+            ('workbuddy_max_output_tokens', 8, 'UNSUPPORTED_PARAMETER'),
+            ('tools', [{'type': 'function'}], 'CLIENT_TOOLS_UNSUPPORTED'),
+        ):
+            with self.subTest(field=field), self.assertRaises(ChannelError) as error:
+                normalize_provider_request(dict(payload, **{field: value}), workbuddy_chat=True)
+            self.assertEqual(error.exception.code, code)
 
     def test_single_text_part_and_empty_tools_preserve_execution_identity(self):
         text = "测试\n  literal whitespace  "
