@@ -58,14 +58,8 @@ def main():
     from native_harness_api.ledger_store import NativeLedger
     from native_harness_api.node import Journal, NodePolicy, Runner
     from native_harness_api.openai_provider import OpenAIProvider
-    from native_harness_api.public_sfe_adapter import PublicSfeAdapter
     from native_harness_api.runtime import node_tick
-    from native_harness_api.supervised_acp_transport import SupervisedACPTransport
-    from native_harness_api.workbuddy_node_session import WorkBuddyNodeOwnedSession
-    from native_harness_api.workbuddy_chat import CLI_OUTPUT_ENV, workbuddy_output_environment
-    from test_ledger_multiple_models import synthetic_success
     from test_native_ledger_http import http_server
-    from test_public_sfe_owned_session import CHILD, SyntheticTransport, digest
 
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='native-provider-chain-')))
@@ -90,6 +84,13 @@ def main():
         provider_url = stack.enter_context(http_server(provider))
         calls = []
         if workbuddy:
+            from native_harness_api.public_sfe_adapter import PublicSfeAdapter
+            from native_harness_api.supervised_acp_transport import SupervisedACPTransport
+            from native_harness_api.workbuddy_chat import CLI_OUTPUT_ENV, workbuddy_output_environment
+            from native_harness_api.workbuddy_node_session import WorkBuddyNodeOwnedSession
+            from test_ledger_multiple_models import synthetic_success
+            from test_public_sfe_owned_session import CHILD, SyntheticTransport, digest
+
             def invoke(*, model_id, messages, max_output_tokens, on_event, cancellation, mcp_handoff=None):
                 effective = workbuddy_output_environment({}, max_output_tokens)[CLI_OUTPUT_ENV]
                 calls.append((model_id, effective, messages[0]['content']))
