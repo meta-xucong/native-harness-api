@@ -1,5 +1,9 @@
 # 普通 Provider 回归
 
+## WorkBuddy 历史请求的账本大小边界
+
+使用包含系统说明、多轮中文历史、工具定义和 `max_completion_tokens` 的合成请求复现实际 Provider 归一化。规范化请求在 64 KiB 内但账本封装超过 64 KiB 时，验证账本可以建单并按原幂等键回读原任务。直接将超过 64 KiB 的规范化请求提交给 Native 账本时，验证 HTTP 413 `BODY_TOO_LARGE`，且账本没有创建该任务。
+
 ## 2026-12-09 WorkBuddy MCP 工具回合
 
 字段级实机证据确认，WorkBuddy 先通过 `ToolSearch` 发现工具，再以 `DeferExecuteTool` 发布 `{toolName, params}` 快照。同一原生调用 ID 的权限请求只带 `params` 内容。离线正向夹具回放该封装，负向用例覆盖参数变化、未登记的 MCP 服务、本机内置工具、额外封装字段和同形异名工具。

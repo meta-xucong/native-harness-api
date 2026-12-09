@@ -8,8 +8,9 @@ import uuid
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError, model_validator
+from pydantic_core import PydanticCustomError
 
-from .contracts import MAX_RESULT_WIRE_BYTES
+from .contracts import MAX_REQUEST_BYTES, MAX_RESULT_WIRE_BYTES
 from .errors import ChannelError
 from .text_adapters import TEXT_ALIAS_PREFIXES
 from .workbuddy_chat import MAX_REQUESTED_OUTPUT
@@ -18,7 +19,6 @@ from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, allow_client_to
 from .workbuddy_token_usage import MAX_USAGE_REQUESTS, METERED_MODELS, measured_usage
 
 CONTRACT = 'harness.invoke.v1'
-MAX_REQUEST_BYTES = 65536
 MAX_RESULT_BYTES = 262144  # Aggregate decoded UTF-8 output text, not JSON framing.
 ID = Annotated[StrictStr, Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$')]
 DIGEST = Annotated[StrictStr, Field(pattern=r'^[0-9a-f]{64}$')]
@@ -123,12 +123,15 @@ class HarnessCreate(Strict):
         if self.origin_key != 'h_' + digest(self.identity.model_dump()):
             raise ValueError('Identity digest mismatch')
         request = self.request
-        if (self.request_digest != digest(request.client_request.model_dump())
+        client_bytes = canonical(request.client_request.model_dump()).encode('utf-8')
+        if (self.request_digest != hashlib.sha256(client_bytes).hexdigest()
                 or request.messages != request.client_request.messages
                 or request.binding.model_alias != request.client_request.model):
             raise ValueError('Frozen request mismatch')
-        if len(canonical(self.model_dump()).encode()) > MAX_REQUEST_BYTES:
-            raise ValueError('Request too large')
+        # The wire envelope repeats messages. Apply the budget to the same
+        # canonical request as the Provider, with the copy checked above.
+        if len(client_bytes) > MAX_REQUEST_BYTES:
+            raise PydanticCustomError('harness_body_too_large', 'Request too large')
         return self
 
 
@@ -418,7 +421,13 @@ class HarnessMixin(HarnessEventsMixin):
         try:
             parsed = HarnessCreate.model_validate(payload)
             payload = parsed.model_dump()
-        except (ValidationError, ValueError, TypeError, UnicodeError):
+        except ValidationError as error:
+            if (error.error_count() == 1
+                    and error.errors(include_url=False, include_context=False, include_input=False)[0]['type']
+                    == 'harness_body_too_large'):
+                _fail('BODY_TOO_LARGE', 413)
+            _fail('invalid_harness_request', 422)
+        except (ValueError, TypeError, UnicodeError):
             _fail('invalid_harness_request', 422)
         config = self._harness_owner(scope, payload)
         source, workspace = self._scope(scope)

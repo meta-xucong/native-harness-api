@@ -13,9 +13,11 @@ from native_harness_api.ledger_contract import (
 )
 from native_harness_api.ledger_store import NativeLedger
 from native_harness_api.ledger_http import LedgerHTTP
-from native_harness_api.contracts import TASK_WAIT_MS
+from native_harness_api.contracts import Binding, MAX_REQUEST_BYTES, TASK_WAIT_MS, canonical, envelope
+from native_harness_api.contracts import Identity as RequestIdentity
 from native_harness_api.errors import ChannelError
 from native_harness_api.ledger_events import MAX_TEXT_BYTES
+from native_harness_api.openai_provider import normalize_provider_request
 
 
 class NativeLedgerEventFormatTests(unittest.TestCase):
@@ -101,6 +103,44 @@ class NativeLedgerEventFormatTests(unittest.TestCase):
         status,page,_=http.handle('GET',path,headers,None)
         self.assertEqual(status,200)
         self.assertEqual(page['schema_version'],'native-events-v2')
+
+    def test_workbuddy_chat_fits_request_budget_even_with_duplicated_wire_messages(self):
+        history = [{'role': 'system', 'content': 'Example DSH instructions.'},
+                   {'role': 'user', 'content': '测试记录' * 3200},
+                   {'role': 'assistant', 'content': 'Prior response.'},
+                   {'role': 'user', 'content': 'Please continue.'}]
+        request, stream = normalize_provider_request({
+            'model': self.binding.model_alias, 'messages': history, 'stream': True,
+            'max_completion_tokens': 128000,
+            'tools': [{'type': 'function', 'function': {'name': 'example', 'parameters': {'type': 'object'}}}],
+        }, workbuddy_chat=True, workbuddy_client_tools=True)
+        identity = RequestIdentity('source', 'tenant', 'principal', 'long-chat')
+        payload = envelope(identity, request, Binding(**self.binding.wire()), 'ledger')
+        self.assertTrue(stream)
+        self.assertLess(len(canonical(request).encode()), MAX_REQUEST_BYTES)
+        self.assertGreater(len(canonical(payload).encode()), MAX_REQUEST_BYTES)
+        http = LedgerHTTP(self.ledger, 'source-secret-123456', 'node-secret-123456')
+        headers = HTTPMessage()
+        headers['Authorization'] = 'Bearer source-secret-123456'
+        status, task, _ = http.handle('POST', '/bridge/v1/tasks', headers, payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(task['request']['client_request'], request)
+        self.assertEqual(task['request_digest'], payload['request_digest'])
+        _, replay, _ = http.handle('GET', '/bridge/v1/tasks/by-origin/' + identity.origin_key, headers, None)
+        self.assertEqual(replay['remote_task_id'], task['remote_task_id'])
+
+    def test_oversized_normalized_request_is_rejected_before_creating_task(self):
+        identity = RequestIdentity('source', 'tenant', 'principal', 'oversized-chat')
+        request = {'model': self.binding.model_alias, 'stream': False, 'n': 1,
+                   'messages': [{'role': 'user', 'content': '测试' * 12000}]}
+        payload = envelope(identity, request, Binding(**self.binding.wire()), 'ledger')
+        with self.assertRaises(ChannelError) as error:
+            self.ledger.create_harness_task(self.scope, payload)
+        self.assertEqual((error.exception.status, error.exception.code, error.exception.accepted),
+                         (413, 'BODY_TOO_LARGE', False))
+        with self.assertRaises(ChannelError) as not_found:
+            self.ledger.get_task_by_origin(self.scope, identity.origin_key)
+        self.assertEqual(not_found.exception.status, 404)
 
     def test_waiting_node_wakes_after_committed_task(self):
         http = LedgerHTTP(self.ledger, 'source-secret-123456', 'node-secret-123456')
