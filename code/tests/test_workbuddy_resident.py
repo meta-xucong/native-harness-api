@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 from native_harness_api.workbuddy_resident import ResidentWorkBuddy, project_resident_result
 from native_harness_api.workbuddy_chat import CLI_OUTPUT_ENV
 from native_harness_api.node import Journal, Runner
-from native_harness_api.stage_timing import trace_task
+from native_harness_api.stage_timing import timed_stage, trace_task
 from native_harness_api.windows_job import WindowsJobError
 from test_node import Client, policy
 
@@ -45,12 +45,10 @@ class ResidentTests(unittest.TestCase):
         self.host.close.return_value = {'owned_job_empty': True, 'cleanup_complete': True}
         self.engine = Mock()
         self.engine.run.side_effect = lambda *args, **kw: result()
-        self.probe = Mock()
-        self.probe.run.return_value = result()
-        self.probe.transport.observe.return_value = {'cleanup_complete': True}
         self.warmup = Mock()
         self.warmup.run.return_value = result()
         self.warmup.transport.observe.return_value = {'cleanup_complete': True}
+        self.startup_session_created = False
         self.assets = ({'host_node': 'node.exe', 'product_version': '5.11.3'},
                        ['node.exe', 'relay.mjs', 'launcher.mjs'])
         self.addCleanup(self.resident.close)
@@ -61,18 +59,28 @@ class ResidentTests(unittest.TestCase):
         return {'PATH': 'test'}
 
     def start(self):
+        def warmup(_, *, on_ready, **kwargs):
+            def run(*args, **options):
+                value = self.warmup.run.return_value
+                if value['session']['account_verified'] is True:
+                    on_ready(self.warmup.protocol)
+                    self.startup_session_created = True
+                return value
+            self.warmup.run.side_effect = run
+            return self.warmup
+
         with (patch.object(self.resident, '_verify_assets', return_value=self.assets) as verify,
               patch.object(self.resident, 'STARTUP_QUIET_SECONDS', 0),
               patch('native_harness_api.workbuddy_resident._tools',
                     return_value=(None, None, Mock(return_value=self.profile))),
               patch('native_harness_api.workbuddy_resident.SupervisedACPTransport',
-                    side_effect=[self.host, Mock(), Mock()]),
-              patch('native_harness_api.workbuddy_resident.WorkBuddyRecoverySession', return_value=self.probe),
-              patch('native_harness_api.workbuddy_resident.WorkBuddyWarmupSession', return_value=self.warmup)):
+                    side_effect=[self.host, Mock()]) as transport,
+              patch('native_harness_api.workbuddy_resident.WorkBuddyWarmupSession', side_effect=warmup)):
             self.resident.prepare()
         verify.assert_called_once_with()
+        self.assertEqual(transport.call_count, 2)
         self.host.start.assert_called_once()
-        self.assertIsNone(self.probe.run.call_args.kwargs['prompt'])
+        self.warmup.run.assert_called_once()
         self.assertIsNone(self.warmup.run.call_args.kwargs['prompt'])
         self.assertEqual(self.warmup.run.call_args.kwargs['model_id'], 'fixture-a')
 
@@ -103,7 +111,8 @@ class ResidentTests(unittest.TestCase):
         self.assertFalse(token_file.exists())
 
     def test_compatible_limits_share_the_same_effective_host(self):
-        self.resident.max_output_tokens = 100000
+        self.resident = ResidentWorkBuddy(self.resident.target, cleanup_timeout=.04, warm_output_tokens=128000)
+        self.addCleanup(self.resident.close)
         self.start()
         self.assertEqual(self.host.start.call_args.args[2][CLI_OUTPUT_ENV], '100000')
         with self.resident.prepare_task(max_output_tokens=128000):
@@ -126,7 +135,7 @@ class ResidentTests(unittest.TestCase):
         center.start.return_value = address
         center.healthy.return_value = center.close.return_value = True
         self.resident.borrow_center = True
-        self.probe.protocol.verified_uid = 'fixture-account'
+        self.warmup.protocol.verified_uid = 'fixture-account'
         binding = patch('native_harness_api.workbuddy_resident.WorkBuddySandboxCenter', return_value=center)
         return center, binding
 
@@ -135,13 +144,12 @@ class ResidentTests(unittest.TestCase):
 
         def bind(uid):
             self.assertEqual(uid, 'fixture-account')
-            self.probe.run.assert_called_once()
-            self.warmup.run.assert_not_called()
+            self.assertFalse(self.startup_session_created)
 
         center.bind.side_effect = bind
         with factory:
             self.start()
-        self.assertIsNone(self.probe.protocol.verified_uid)
+        self.assertIsNone(self.warmup.protocol.verified_uid)
         self.assertEqual(self.host.start.call_args.args[2]['SANDBOX_CENTER_IPC_ADDRESS'], 'center-address')
         self.assertIsNone(self.turn('fixture-a')['fault'])
         self.assertTrue(self.resident.ready)
@@ -155,10 +163,11 @@ class ResidentTests(unittest.TestCase):
 
     def test_unverified_account_never_binds_center(self):
         center, factory = self.use_center()
-        self.probe.run.return_value['session']['account_verified'] = False
+        self.warmup.run.return_value['session']['account_verified'] = False
         with factory, self.assertRaisesRegex(RuntimeError, 'NOT_READY'):
             self.start()
         center.bind.assert_not_called()
+        self.assertFalse(self.startup_session_created)
         center.close.assert_called_once()
         self.assertFalse(self.resident.ready)
 
@@ -257,6 +266,24 @@ class ResidentTests(unittest.TestCase):
             runner.run_once(report_readiness=True)
         client.next_task.assert_not_called()
 
+    def test_listener_preparation_can_be_traced_before_any_task_offer(self):
+        resident = Mock()
+
+        def prepare():
+            with timed_stage('workbuddy.resident_start'):
+                pass
+
+        resident.prepare.side_effect = prepare
+        runner = Runner(Client(tasks=[]), Journal(self.root / 'journal'), Mock(), policy=policy(), resident=resident)
+        runner.trace_timing = True
+        output = StringIO()
+        with redirect_stderr(output):
+            self.assertEqual(runner.run_once()['outcome'], 'idle')
+        begin, end = map(json.loads, output.getvalue().splitlines())
+        self.assertIsNone(begin['task_id'])
+        self.assertEqual(end['stage'], 'workbuddy.resident_start')
+        self.assertIsNone(end['task_id'])
+
     def test_listener_loss_during_poll_does_not_consume_start_grant(self):
         client = Client()
         client.heartbeat = Mock()
@@ -278,7 +305,7 @@ class ResidentTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'STARTUP_JOB_UNCONFIRMED'):
                 self.start()
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
-        decision = rows[-1]
+        decision = next(row for row in rows if row['stage'] == 'workbuddy.resident_job_census' and row['event'] == 'end')
         self.assertEqual((decision['phase'], decision['decision'], decision['active_count']),
                          ('startup', 'tracking_unconfirmed', None))
         self.assertFalse(self.resident.ready)

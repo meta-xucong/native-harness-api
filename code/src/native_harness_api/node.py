@@ -20,6 +20,7 @@ from .contracts import (Binding, Identity, NodeOffer, MAX_RESULT_BYTES, PRE_PROM
                         pre_prompt_abort_result)
 from .workbuddy_chat import OUTPUT_LIMIT_FIELD
 from .workbuddy_tool_contract import TOOL_ERRORS, allow_client_tools
+from .workbuddy_token_usage import METERED_MODELS, measured_usage
 from .errors import ChannelError
 from .stage_timing import timed_stage, trace_task
 from .text_adapters import TEXT_ALIAS_PREFIXES
@@ -290,9 +291,11 @@ class Runner:
         if sum(len(b['text'].encode('utf-8')) for b in blocks) > MAX_RESULT_BYTES:
             raise ValueError('Native output too large')
         result = {k: value[k] for k in ('outcome', 'liveness', 'output_blocks', 'native_completion', 'model_evidence', 'usage')}
-        if result['usage'] != {'state': 'unknown'}:
-            raise ValueError('P1a adapter only supports explicitly unknown usage')
         expected = task['request']['binding']['native_model']
+        if (result['usage'] != {'state': 'unknown'}
+                and (expected not in METERED_MODELS or result['outcome'] != 'succeeded'
+                     or result['liveness'] != 'stopped_confirmed' or not measured_usage(result['usage']))):
+            raise ValueError('Invalid measured WorkBuddy usage')
         evidence = result['model_evidence']
         if not isinstance(evidence, dict) or set(evidence) != {'selected', 'reported'}:
             raise ValueError('Invalid native model evidence')
@@ -311,6 +314,7 @@ class Runner:
             result.update(outcome='failed', output_blocks=[])
             code = 'NATIVE_EMPTY_RESULT'
         if result['outcome'] == 'failed':
+            result['usage'] = {'state': 'unknown'}
             result['code'] = code if code in {'MODEL_MISMATCH', 'NATIVE_EMPTY_RESULT'} | TOOL_ERRORS else 'NATIVE_FAILED'
         return result
 
@@ -389,7 +393,8 @@ class Runner:
                 return {'outcome': 'idle'}
             if self.resident is not None:
                 try:
-                    self.resident.prepare()
+                    with trace_task(None, enabled=self.trace_timing):
+                        self.resident.prepare()
                 except Exception:
                     if report_readiness:
                         self._report_attention()

@@ -18,6 +18,34 @@ class UsageEvidenceTests(unittest.TestCase):
     def summary(self, evidence, **kwargs):
         return evidence.summary('root', 'run', accepted=True, **kwargs)
 
+    def test_reconciles_raw_cache_hits_and_distinct_requests_against_terminal(self):
+        e = UsageEvidence()
+        model = 'deepseek-v4.1-flash'
+        raw = {'prompt_tokens': 21539, 'completion_tokens': 3, 'total_tokens': 21542,
+               'prompt_cache_miss_tokens': 18467, 'prompt_cache_hit_tokens': 3072,
+               'prompt_cache_write_tokens': 0, 'prompt_tokens_details': {'cached_tokens': 3072},
+               'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}
+        first = sample(raw)
+        first['update']['_meta']['codebuddy.ai/requestModelId'] = model
+        e.observe(first)
+        e.observe(first)
+        self.assertIsNone(e.verified_turn('root', 'run', model))
+        second = sample(dict(raw, prompt_tokens=50, completion_tokens=2, total_tokens=52,
+                             prompt_cache_miss_tokens=38, prompt_cache_hit_tokens=10, prompt_cache_write_tokens=2,
+                             prompt_tokens_details={'cached_tokens': 10}, cache_creation_input_tokens=2), message='second')
+        second['update']['_meta']['codebuddy.ai/requestModelId'] = model
+        e.observe(second)
+        idle = {'sessionId': 'root', 'update': {'sessionUpdate': 'state_update', 'state': 'idle',
+                '_meta': {REQUEST_ID: 'run'}, 'usage': {'inputTokens': 21589, 'outputTokens': 5,
+                'totalTokens': 21594, 'cachedReadTokens': 3082, 'cachedWriteTokens': 2}}}
+        e.observe(idle)
+        self.assertEqual(e.verified_turn('root', 'run', model), dict(state='measured', input_tokens=21589,
+            output_tokens=5, cache_read_tokens=3082, cache_write_tokens=2))
+        self.assertIsNone(e.verified_turn('root', 'other', model))
+        second['update']['_meta']['codebuddy.ai/responseModelId'] = 'different-model'
+        e.observe(second)
+        self.assertIsNone(e.verified_turn('root', 'run', model))
+
     def test_duplicates_zero_and_no_invented_total_or_price(self):
         e = UsageEvidence()
         for _ in range(3): e.observe(sample())

@@ -70,6 +70,7 @@ func (u *nativeProviderHTTP) DoWithTLS(req *http.Request, proxy string, id int64
 type fixtureStream struct {
     http.ResponseWriter
     wire bytes.Buffer
+    result *OpenAIForwardResult
 }
 
 func (w *fixtureStream) Write(frame []byte) (int, error) {
@@ -124,7 +125,7 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
         streamsMu.Unlock()
         c, _ := gin.CreateTestContext(stream)
         c.Request = req
-        _, _ = service.ForwardAsChatCompletions(req.Context(), c, account, body, "", "")
+        stream.result, _ = service.ForwardAsChatCompletions(req.Context(), c, account, body, "", "")
     }))
     defer gateway.Close()
     ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
@@ -144,6 +145,12 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
         require.True(t, streams[2].done(), "first tool call SSE must end with [DONE]")
         require.True(t, streams[3].done(), "same-ID continuation SSE must end with [DONE]")
         require.False(t, streams[4].done(), "missing evidence must end with a refusal, not [DONE]")
+        for i, want := range [][4]int{{12, 3, 4, 2}, {15, 2, 4, 1}} {
+            require.NotNil(t, streams[i+2].result)
+            usage := streams[i+2].result.Usage
+            require.Equal(t, want, [4]int{usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens})
+            require.Equal(t, 1, strings.Count(streams[i+2].wire.String(), `"usage":`)-strings.Count(streams[i+2].wire.String(), `"usage":null`))
+        }
     } else {
         require.Len(t, upstream.seen, 3)
     }
@@ -171,6 +178,9 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
         require.NoError(t, err)
         require.Equal(t, http.StatusOK, res.StatusCode, string(result))
         require.Equal(t, "42", gjson.GetBytes(result, "choices.0.message.content").String())
+        require.Equal(t, int64(17), gjson.GetBytes(result, "usage.total_tokens").Int())
+        require.Equal(t, int64(4), gjson.GetBytes(result, "usage.prompt_tokens_details.cached_tokens").Int())
+        require.Equal(t, int64(1), gjson.GetBytes(result, "usage.prompt_tokens_details.cache_write_tokens").Int())
         changed, err := sjson.SetBytes(replay, fmt.Sprintf("messages.%d.content", len(history)-1), "altered tool result")
         require.NoError(t, err)
         req, err = http.NewRequestWithContext(ctx, http.MethodPost, origin + "/v1/chat/completions", bytes.NewReader(changed))

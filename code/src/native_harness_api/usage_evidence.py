@@ -1,21 +1,27 @@
-"""Bounded, non-billing beta16 model-request evidence, never usage estimation.
+"""Bounded beta16 model-request and fresh-session token receipts.
 
 Source: official 0.2.0-beta.16 docs/acp-v2.md usage contract (SHA256
 97c612e2682ab1ed235ec3797f8bbab7ccd8f9f918a6204e34b8ca75d1fec9c2).
 Scalar names below are an explicit conservative projection allowlist, NOT a
 promise every provider supplies them or that similarly named counters add up.
-No complete-request manifest exists here: aggregate coverage always unproven.
+The terminal cumulative snapshot corroborates a single fresh, unresumed session.
 """
 import hashlib
 import json
 import math
 
+from .workbuddy_token_usage import COUNTERS, METERED_MODELS, measured_usage, token_count
+
 TOKEN_FIELDS = frozenset({
     'input_tokens', 'output_tokens', 'prompt_tokens', 'completion_tokens', 'total_tokens',
     'cache_read_input_tokens', 'cache_creation_input_tokens',
+    'prompt_cache_hit_tokens', 'prompt_cache_miss_tokens', 'prompt_cache_write_tokens',
     'inputTokens', 'outputTokens', 'totalTokens', 'cacheReadTokens', 'cacheCreationTokens',
 })
 CREDIT_FIELDS = frozenset({'credit', 'credits'})
+_DETAIL = 'prompt_tokens_details.cached_tokens'
+_REQUEST_MODEL = 'codebuddy.ai/requestModelId'
+_RESPONSE_MODEL = 'codebuddy.ai/responseModelId'
 
 
 def _identity(value):
@@ -44,6 +50,8 @@ class UsageEvidence:
         self._events = 0
         self._issues = set()
         self._scope_only = 0
+        self._terminal = {}
+        self._models = {}
 
     def observe(self, envelope):
         self._events += 1
@@ -60,6 +68,32 @@ class UsageEvidence:
                 if update.get('sessionUpdate') == 'usage_update':
                     self._scope_only += 1
                 return
+            root_session = envelope.get('sessionId')
+            run = meta.get('codebuddy.ai/requestId')
+            root_run = meta.get('codebuddy.ai/rootRequestId')
+            message = meta.get('codebuddy.ai/messageId')
+            child = meta.get('codebuddy.ai/subagent')
+            if child is None and root_run is None:
+                root_run = run
+            if (update.get('sessionUpdate') == 'state_update' and update.get('state') == 'idle'
+                    and 'usage' in update and child is None and root_run == run
+                    and _identity(root_session) and _identity(run)):
+                self._remember(self._terminal, (root_session, run), self._terminal_counts(update['usage']))
+            session = child.get('sessionId') if type(child) is dict else root_session
+            attributed = (all(_identity(v) for v in (root_session, root_run, session, run, message))
+                          and (root_run == run if child is None else type(child) is dict and session != root_session))
+            key = (root_session, root_run, session, run, message) if attributed else None
+            if key and (_REQUEST_MODEL in meta or _RESPONSE_MODEL in meta):
+                models = self._models.get(key)
+                if models is None and len(self._models) < self.max_records:
+                    models = self._models[key] = {}
+                if models is None:
+                    self._issues.add('record_limit')
+                else:
+                    for field in (_REQUEST_MODEL, _RESPONSE_MODEL):
+                        if field in meta:
+                            value = meta[field]
+                            self._remember(models, field, value if _identity(value) else None)
             if 'usage' not in meta:
                 if update.get('sessionUpdate') == 'usage_update':
                     self._scope_only += 1
@@ -68,24 +102,12 @@ class UsageEvidence:
             if type(raw) is not dict or len(raw) > 64:
                 self._issues.add('invalid_usage')
                 return
-            root_session = envelope.get('sessionId')
-            root_run = meta.get('codebuddy.ai/rootRequestId')
-            run = meta.get('codebuddy.ai/requestId')
-            message = meta.get('codebuddy.ai/messageId')
-            child = meta.get('codebuddy.ai/subagent')
-            session = root_session
-            if child is not None:
-                if type(child) is not dict:
-                    self._issues.add('unattributed_usage')
-                    return
-                session = child.get('sessionId')
             if not all(_identity(v) for v in (root_session, root_run, session, run, message)):
                 self._issues.add('unattributed_usage')
                 return
-            if (child is None and root_run != run) or (child is not None and session == root_session):
+            if key is None:
                 self._issues.add('identity_conflict')
                 return
-            key = (root_session, root_run, session, run, message)
             fields = {}
             issues = set()
             for name, value in raw.items():
@@ -99,6 +121,14 @@ class UsageEvidence:
                         fields[name] = value
                     else:
                         issues.add('invalid_counter')
+                elif name == 'prompt_tokens_details':
+                    if type(value) is not dict:
+                        issues.add('invalid_counter')
+                    elif 'cached_tokens' in value:
+                        if token_count(value['cached_tokens']):
+                            fields[_DETAIL] = value['cached_tokens']
+                        else:
+                            issues.add('invalid_counter')
                 else:
                     # Do not export arbitrary metadata (including numeric IDs),
                     # nested provider objects, prompt text or credentials.
@@ -125,6 +155,68 @@ class UsageEvidence:
                         previous['fields'].update(fields)
         except (ValueError, TypeError, OverflowError, UnicodeError, RecursionError):
             self._issues.add('invalid_usage')
+
+    def _remember(self, collection, key, value):
+        if key not in collection and len(collection) >= self.max_records:
+            self._issues.add('record_limit')
+        elif key in collection and collection[key] != value:
+            collection[key] = None  # No sequence that can reconcile conflicting receipts.
+        else:
+            collection[key] = value
+
+    @staticmethod
+    def _terminal_counts(raw):
+        if type(raw) is not dict:
+            return None
+        values = tuple(raw.get(key) for key in ('inputTokens', 'outputTokens', 'totalTokens'))
+        caches = tuple(raw.get(key) for key in ('cachedReadTokens', 'cachedWriteTokens'))
+        if not all(token_count(value) for value in values) or not all(
+                value is None or token_count(value) for value in caches):
+            return None
+        return values, caches
+
+    @staticmethod
+    def _partition(raw):
+        # Raw fields seen on both pinned WorkBuddy routes. The generic read
+        # counter can be zero even when the provider-specific hit is nonzero.
+        full, output = raw.get('prompt_tokens'), raw.get('completion_tokens')
+        read, miss, write = (raw.get(key) for key in ('prompt_cache_hit_tokens', 'prompt_cache_miss_tokens',
+                                                      'prompt_cache_write_tokens'))
+        if not all(token_count(value) for value in (full, output, read, miss, write, raw.get('total_tokens'))):
+            return None
+        if (full != miss + read + write or raw['total_tokens'] != full + output
+                or raw.get(_DETAIL, read) != read or raw.get('cache_read_input_tokens', read) not in (0, read)
+                or raw.get('cache_creation_input_tokens', write) != write):
+            return None
+        return full, output, read, write
+
+    def verified_turn(self, session, run, model):
+        """Measure only an ACK-bound turn in one fresh session on a known route."""
+        terminal = self._terminal.get((session, run))
+        if terminal is None or self._issues or model not in METERED_MODELS:
+            return None
+        records = [(key, record) for key, record in self._records.items() if key[:2] == (session, run)]
+        totals = [0] * len(COUNTERS)
+        for key, record in records:
+            models = self._models.get(key, {})
+            # The pinned SDK may omit model metadata on the one primary model
+            # request. Multiple requests need an explicit model for each one.
+            default = model if len(records) == 1 else None
+            if (key[2] != session or models.get(_REQUEST_MODEL, default) != model
+                    or models.get(_RESPONSE_MODEL, model) != model
+                    or record['issues'] - {'unsupported_native_fields'}):
+                return None
+            partition = self._partition(record['fields'])
+            if partition is None:
+                return None
+            totals = [a + b for a, b in zip(totals, partition)]
+        full, output, read, write = totals
+        (terminal_input, terminal_output, terminal_total), caches = terminal
+        if (terminal_output != output or terminal_input != full or terminal_total != full + output
+                or any(value is not None and value != actual for value, actual in zip(caches, (read, write)))):
+            return None
+        usage = {'state': 'measured', **dict(zip(COUNTERS, totals))}
+        return usage if measured_usage(usage) else None
 
     def summary(self, root_session, root_run, *, accepted=False, terminal_observed=False):
         result = {'schema_version': 'native-metering-evidence-v1', 'state': 'unknown',

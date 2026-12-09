@@ -79,7 +79,9 @@ DSH 回传 `role: "tool"` 后，Native 以原模型、资源域、原调用 ID�
 
 当前每轮向 DSH 交接一个普通函数，后续可继续发起不同函数。支持 `auto`、`none`、`required` 和指定函数。多个不同提案、缺少目录证据、以及无法证明终态的交接各有明确状态。`strict: true`、非函数工具和非文本工具结果未纳入这一合同。工具定义和历史也受原请求大小上限约束。WorkBuddy 原有本机工具和审批沿用既有规则。
 
-原生 Sub2API会自动加入 `stream_options.include_usage=true`，Native接受它，但真实完整用量仍unknown，**不会输出伪造的usage或零token**。从流式请求切换到同键 `stream:false` 权威恢复时，可以保留这一选项；Provider 忽略它并回读同一结果。Sub2API当前内部会把缺失计量记为零值；它不是Native测量证据，也不代表已具备准确计费。
+固定 WorkBuddy Node 的 DeepSeek-V4.1-Flash、GLM-5.3-Flash 路由优先核对官方用量。每个 Native 请求创建一个新会话。按会话、原生轮次和模型请求 ID 去重汇总原始输入、输出、缓存读写，并与同轮的会话终态快照核对。只在选模回读、原生终态、会话关闭与清理均确认，且原始分项和终态合计一致时保存 `usage.state: measured`。发现计量缺项、子代理、显式模型不一致或计数冲突时保留 `unknown`。缓存命中使用原始命中和明细；通用缓存读字段的零值可能与真实命中不同。WorkBuddy 有时不附独立响应模型 ID，此计量不等同于实际模型结算凭证。
+
+已核对用量随每个请求的终态入账。非流式响应含标准 `usage`，流式请求设置 `stream_options.include_usage=true` 时，在结束原因之后、`[DONE]` 之前发一条 `choices: []` 的用量帧。`prompt_tokens` 包含缓存读写，`prompt_tokens_details.cached_tokens` 与 `cache_write_tokens` 各自表示缓存读和写；计价的未命中输入为 `prompt_tokens - cached_tokens - cache_write_tokens`。工具提案与工具结果续接属于两个 Native 请求，各发各自的用量。同键回读复用已入账结果。历史 `unknown` 结果仍省略 `usage`，也不填零；若下游显示零，需以有无原生回执为准。
 
 下游请求必须带`stream:true`才会获得SSE；请求`stream:false`仍返回JSON，Provider不会强制改变OpenAI响应形状。WorkBuddy 对尾部追加内容发 v2 `text_delta`，经 Bridge 增量事件页投影成标准`choices.delta`；发生更正时使用完整`text_snapshot`，仍执行前缀检查。事件到达后，Provider每250ms观察一次并输出；无新正文时最多每15秒发注释保活。它不是厂商原始token流。Native 每任务最多保存4096条、16 MiB事件，事件存储总量64 MiB；ACP读取最多65536帧/64 MiB，单帧262144字节；最终文本仍有262144 UTF-8字节上限。Native reducer避免每个小chunk反复拼接整段文本，事件泵会合并尚未发送的相邻增量。执行配置默认40分钟，上限60分钟；Provider默认观察45分钟，最大2小时。客户端断线或观察等待结束不会取消/重发任务，同一幂等键可只读恢复。上述都是明确的有限预算，不代表任意高频输出都保证持续30分钟。快照缩短/改写或最终不一致时返回`NATIVE_STREAM_REWRITE_REQUIRED`错误然后关闭，无finish_reason、usage或[DONE]。终态验证成功才输出stop与[DONE]。心跳/状态只在注释中，普通SDK可能不显示；工具审批仍在本机，不会自动放行。原生Sub2API可能追加截断错误，不应把EOF或临时文字当完整成功。
 

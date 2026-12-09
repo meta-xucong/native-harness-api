@@ -14,6 +14,8 @@
 
 使用下文 WorkBuddy 适配回放的命令并加 `--client-tools`。原版 DSH Agent Loop 看到标准 `tool_calls` 后执行一个本机纯算术测试工具。模拟 WorkBuddy 子进程通过 Native 的 ACP 会话启动代码，使用锁定的 MCP TypeScript SDK `1.31.0` 发现并调用临时 MCP 服务。两个相同 `tools/call` 只形成一个提案。Native Ledger 记录同一个调用 ID，DSH 的真实工具注册执行体返回 `42`，后续模型输入收到该值并返回 `Native received client result 42`。
 
+工具提案和续接分别对照输入、输出、缓存读和非零缓存写。模拟 WorkBuddy 为每次模型请求重复发送用量更新，Native 应各入账一次。原版 Sub2API 的固定 Go 转发器与原版 DSH 各自断言两份用量；同键非流式回读只返回原本的续接用量。
+
 模拟首轮先发固定 beta.16 形状的 `tool_call` 和 `session/request_permission`，收到 `allow_once` 后才发出 MCP 提案。权限专项回放覆盖未列目录、跨轮次、跨工具、子智能体、参数不符、沙箱元数据、永久权限选项、已经结束的工具调用及插入回执延迟。拒绝分支等待同一轮终态，清理证据缺失时保持未决。固定包 `lib/session/server-interactions.js` 的内存调用另外核对了请求形状和临时许可语义。这个测试没有启动账号会话或模型。
 
 本轮权限、会话、Provider 和账本专项共 172 项通过。原版 DSH 与 Sub2API 转发串联同时覆盖正常提案与无关 MCP 请求。无关请求收到 `CLIENT_TOOL_PERMISSION_DENIED`，原工具执行次数仍为一次，隔离账本恢复空槽。

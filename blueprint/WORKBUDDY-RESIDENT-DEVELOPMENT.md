@@ -8,7 +8,7 @@ Windows Node 在准入前启动并验证一个官方 Named Pipe listener。独�
 
 ## 生命周期
 
-1. 先在原 journal 锁下恢复未决结果，未恢复前保持原有准入门禁。无待恢复任务才打开并锁住已确认的 managed profile，按冻结绑定校验资产与账号，写入原持久执行标记后启动受管 Windows Job。持锁贯穿整个 listener 生命周期。通过官方 SDK 回读账号与 Product，记录启动宿主的进程对象身份。随后用冻结配置的首个模型开一个空会话，回读模型并关闭会话，整个启动阶段均不发送 prompt。
+1. 先在原 journal 锁下恢复未决结果，未恢复前保持原有准入门禁。无待恢复任务才打开并锁住已确认的 managed profile，按冻结绑定校验资产与账号，写入原持久执行标记后启动受管 Windows Job。持锁贯穿整个 listener 生命周期。通过同一条官方 SDK 连接完成账号和 Product 回读及空会话的创建、模型回读和关闭。经账号校验后，Node 在建会话前确认宿主进程身份，并在启用时核对 Sandbox Center。整个启动阶段不发送 prompt。
 2. 空会话关闭后，最多观察 35 秒。只有完整进程普查连续 2 秒保持同一个宿主和稳定的累计进程数，才上报可接单。追踪器出现不可恢复错误立即停止准入。35 秒仅是启动准备的观察期限，运行中的任务继续使用各自配置的执行时限。
 3. 长轮询返回后，在 claim 和 start grant 前核对当前 profile 的根目录、锁、执行标记及工作目录，验证进程基线，并创建独立工作目录。有授权后复核当前的 Job 基线，再启动短期 SDK relay。若 Job 在这个间隙变化，且原 relay 尚未构造和整个宿主自然收尾都能证实，使用现有 `PRE_PROMPT_ABORTED` 终态。证据不明沿用未决状态。每个任务各自回读模型、独立会话、确认终态、短期 relay 正常关闭和进程基线，再提交结果与 ACK。SDK 断链只代表 detach，仍按原 journal 恢复同一任务证据。
 4. 新增进程仍活跃、协议出错、宿主断线或普查不完整时，停止该宿主并核对整个 Job 清理。只有已获取原生轮次、会话关闭与所需清理证据时才结算原任务。证据不足则保留原不确定状态。关闭操作完成后才能为**下一**任务启动新的宿主，既有授权不重发。
@@ -24,7 +24,7 @@ Node 候选用额外的显式 `workbuddy_resident_center` 开关。sandbox 服�
 
 每个任务结束时仍检查 listener Job 回到原基线，接单前及授权后复核 Center 进程归属。Center 意外退出触发当前任务的取消信号，原授权保持可恢复。停机先关 listener，再关 center，两边均要求完整清理证据。回退保持原绑定和 journal。
 
-`--trace-timing` 的 `harness.session_close`、`workbuddy.resident_job_census` 和 `workbuddy.resident_retire` 区分会话关闭、进程集合验证与整宿主回收。进程验证记录固定原因和数量。
+`--trace-timing` 的 `workbuddy.resident_start`、`workbuddy.verify_assets`、`workbuddy.resident_warmup`、`harness.bootstrap_rpc` 和 `workbuddy.output_limit_rotate` 区分宿主启动、校验、空会话、协议往返和输出上限切换。领单前启动记录的 `task_id` 为 `null`，可按时间与后续任务对齐。`harness.session_close`、`workbuddy.resident_job_census` 和 `workbuddy.resident_retire` 区分会话关闭、进程集合验证与整宿主回收。进程验证记录固定原因和数量。
 
 ## 常驻期间的校验边界
 

@@ -14,6 +14,7 @@ from .text_adapters import TEXT_ALIAS_PREFIXES
 from .workbuddy_chat import MAX_REQUESTED_OUTPUT
 from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, allow_client_tools, valid_call,
                                     valid_parent, valid_tool_request)
+from .workbuddy_token_usage import METERED_MODELS, measured_usage
 
 CONTRACT = 'harness.invoke.v1'
 MAX_REQUEST_BYTES = 65536
@@ -182,13 +183,21 @@ class UnknownUsage(Strict):
     state: Literal['unknown']
 
 
+class MeasuredUsage(Strict):
+    state: Literal['measured']
+    input_tokens: StrictInt
+    output_tokens: StrictInt
+    cache_read_tokens: StrictInt
+    cache_write_tokens: StrictInt
+
+
 class HarnessResult(Strict):
     outcome: Literal['succeeded', 'failed', 'cancelled']
     liveness: Literal['unknown', 'stopped_confirmed']
     output_blocks: Annotated[list[Block], Field(max_length=32)]
     native_completion: NativeCompletion
     model_evidence: ModelEvidence
-    usage: UnknownUsage
+    usage: UnknownUsage | MeasuredUsage
     code: Literal['NATIVE_FAILED', 'MODEL_MISMATCH', 'NATIVE_EMPTY_RESULT',
                   'CLIENT_TOOL_HANDOFF_MISSING', 'CLIENT_TOOL_HANDOFF_CONFLICT', 'CLIENT_TOOL_HANDOFF_INCOMPLETE',
                   'CLIENT_TOOL_PERMISSION_DENIED'] | None = None
@@ -196,6 +205,12 @@ class HarnessResult(Strict):
 
     @model_validator(mode='after')
     def valid_terminal(self):
+        if isinstance(self.usage, MeasuredUsage) and (
+                self.outcome != 'succeeded' or self.liveness != 'stopped_confirmed'
+                or self.model_evidence.selected not in METERED_MODELS
+                or self.model_evidence.reported != self.model_evidence.selected
+                or not measured_usage(self.usage.model_dump())):
+            raise ValueError('Invalid measured WorkBuddy usage')
         if self.client_tool_call is not None and (not valid_call(self.client_tool_call) or self.output_blocks
                 or self.outcome != 'succeeded' or self.liveness != 'stopped_confirmed' or self.native_completion.stop_reason):
             raise ValueError('Invalid client tool proposal')

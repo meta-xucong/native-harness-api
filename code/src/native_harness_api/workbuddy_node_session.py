@@ -156,9 +156,18 @@ class WorkBuddyNodeSession(PublicSfeSession):
         return any(method == 'session/new' for method, _ in self._pending.values())
 
     def evidence(self):
-        return {**super().evidence(), 'last_setup_step': self._last_setup_step,
-                'account_read_confirmed': self._account,
-                'session_new_intent_issued': self._session_new_intent_issued}
+        result = {**super().evidence(), 'last_setup_step': self._last_setup_step,
+                  'account_read_confirmed': self._account,
+                  'session_new_intent_issued': self._session_new_intent_issued}
+        reducer = self.coordinator.reducer
+        if (reducer is not None and reducer.insert_acknowledged and result['model_confirmed']
+                and result['session_close_acknowledged'] and result['outcome'] == 'succeeded'
+                and result['turn']['terminal_observed']):
+            usage = self.usage_evidence.verified_turn(self.coordinator.session_id, reducer.run_id,
+                                                      self.coordinator.model.current)
+            if usage is not None:
+                result['usage'] = usage
+        return result
 
 
 class WorkBuddyNodeOwnedSession(PublicSfeOwnedSession):
@@ -199,7 +208,22 @@ class WorkBuddyRecoverySession(WorkBuddyNodeOwnedSession):
 class WorkBuddyWarmupSession(WorkBuddyNodeOwnedSession):
     """Open and close an empty session through the official managed protocol."""
 
+    def __init__(self, transport, *, on_ready, retain_verified_uid, product_version):
+        super().__init__(transport, product_version=product_version, trace_pipe=True)
+        self.on_ready = on_ready
+        self.retain_verified_uid = retain_verified_uid
+
+    def _make_protocol(self, **kwargs):
+        return super()._make_protocol(retain_verified_uid=self.retain_verified_uid, **kwargs)
+
     def _stages(self, workspace, model_id, prompt):
         if prompt is not None:
             raise ValueError('Warmup does not accept a prompt')
-        return super()._stages(workspace, model_id, prompt)[:3]
+        bootstrap, create, select, _ = super()._stages(workspace, model_id, prompt)
+        open_session, created = create
+
+        def after_bootstrap():
+            self.on_ready(self.protocol)
+            return open_session()
+
+        return [bootstrap, (after_bootstrap, created), select]

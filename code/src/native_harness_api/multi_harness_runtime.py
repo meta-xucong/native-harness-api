@@ -11,6 +11,7 @@ from .bridge_client import BridgeClient, NodeClient
 from .facade import Facade, Service
 from .node import Journal, NodePolicy, Runner
 from .public_sfe_adapter import DurableNativeAdapter
+from .workbuddy_chat import MAX_REQUESTED_OUTPUT
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,7 @@ class MultiHarnessConfig(RuntimeConfig):
     cleanup_timeout: float = 10
     workbuddy_resident: bool = False
     workbuddy_resident_center: bool = False
+    workbuddy_resident_warm_output_tokens: int | None = None
 
     @classmethod
     def from_value(cls, value):
@@ -61,6 +63,10 @@ class MultiHarnessConfig(RuntimeConfig):
         if (type(self.workbuddy_resident_center) is not bool
                 or self.workbuddy_resident_center and not self.workbuddy_resident):
             raise ValueError('workbuddy_resident_center requires workbuddy_resident')
+        limit = self.workbuddy_resident_warm_output_tokens
+        if limit is not None and (not self.workbuddy_resident or type(limit) is not int
+                                  or not 1 <= limit <= MAX_REQUESTED_OUTPUT):
+            raise ValueError('Invalid workbuddy_resident_warm_output_tokens')
         if self.workbuddy_resident:
             def identity(target):
                 recipe = target.recipe
@@ -117,7 +123,8 @@ class MultiHarnessConfig(RuntimeConfig):
             from .workbuddy_resident import ResidentWorkBuddy
             target = next(target for target in self.targets if target.recipe['adapter_id'] == PIPE_ADAPTER_ID)
             resident = ResidentWorkBuddy(target, self.cleanup_timeout,
-                                         borrow_center=self.workbuddy_resident_center)
+                                         borrow_center=self.workbuddy_resident_center,
+                                         warm_output_tokens=self.workbuddy_resident_warm_output_tokens)
         adapter = DurableNativeAdapter(evidence_root,
             bindings=self.configured_bindings, resolve=partial(self.resolve, resident=resident),
             event_horizon=self.execution_timeout)

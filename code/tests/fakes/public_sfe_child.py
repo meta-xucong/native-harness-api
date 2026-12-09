@@ -22,7 +22,7 @@ def emit(value):
     sys.stdout.flush()
 
 def catalog():
-    names = ('synthetic-a', 'synthetic-b', 'fixture-deepseek') if MODE == 'node_client_tool' else ('synthetic-a', 'synthetic-b')
+    names = ('synthetic-a', 'synthetic-b', 'fixture-deepseek', 'deepseek-v4.1-flash') if MODE == 'node_client_tool' else ('synthetic-a', 'synthetic-b')
     return [{'configId': 'model', 'name': 'Model', 'type': 'select', 'currentValue': CURRENT,
              'options': [{'value': name, 'name': name} for name in names]}]
 
@@ -53,6 +53,22 @@ def fixture_call(*, answered, catalog_only=False):
                    text=True, check=True, timeout=12)
 
 
+def tool_terminal(*, answered):
+    if CURRENT != 'deepseek-v4.1-flash':
+        update('state_update', state='idle', stopReason='end_turn')
+        return
+    full, output, read, write = (15, 2, 4, 1) if answered else (12, 3, 4, 2)
+    raw = dict(prompt_tokens=full, completion_tokens=output, total_tokens=full+output,
+               prompt_cache_hit_tokens=read, prompt_cache_miss_tokens=full-read-write,
+               prompt_cache_write_tokens=write, cache_read_input_tokens=0,
+               prompt_tokens_details={'cached_tokens': read})
+    meta = {**META, 'codebuddy.ai/messageId': 'synthetic-model-call', 'usage': raw}
+    for _ in range(2):
+        update('usage_update', used=1000, size=10000, _meta=meta)
+    update('state_update', state='idle', stopReason='end_turn', usage=dict(inputTokens=full,
+           outputTokens=output, totalTokens=full+output, cachedReadTokens=read, cachedWriteTokens=write))
+
+
 for line in sys.stdin:
     request = json.loads(line)
     method = request.get('method')
@@ -64,7 +80,7 @@ for line in sys.stdin:
         if request.get('result') != {'outcome': {'outcome': 'selected', 'optionId': 'allow_once'}}:
             raise RuntimeError('FIXTURE_PERMISSION_NOT_GRANTED')
         fixture_call(answered=False)
-        update('state_update', state='idle', stopReason='end_turn')
+        tool_terminal(answered=False)
         continue
     if MODE == 'node_timed_bootstrap' and method in BOOTSTRAP_DELAY:
         time.sleep(BOOTSTRAP_DELAY[method])
@@ -149,7 +165,7 @@ for line in sys.stdin:
                 fixture_call(answered=True)
                 finish = history[-1]['content']
                 update('agent_message_chunk', messageId='synthetic-answer', content={'type': 'text', 'text': finish})
-                update('state_update', state='idle', stopReason='end_turn')
+                tool_terminal(answered=True)
             else:
                 fixture_call(answered=False, catalog_only=True)
                 emit({'id': request['id'], 'result': {'messageId': 'synthetic-input', '_meta': META}})

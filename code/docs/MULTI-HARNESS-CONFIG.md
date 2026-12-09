@@ -51,6 +51,8 @@ WorkBuddy Node 包可在 `models` 命令中加 `--named-pipe`，用固定版腾�
 
 本机常驻可额外设置 `"workbuddy_resident_center": true`，让 Node 在接单前启动固定官方 Sandbox Center。监听器和 Center 分属两个 Windows Job。官方回读的账号必须匹配现有绑定，Center 取得规则和空会话验证成功后才通告可接单。中心中途退出时，Node 请求取消原轮次并保留未确认的任务。工具进程范围变化时仍可回收整个宿主。正常停止并完成两个 Job 的清理后，移除额外开关即可回到此前的常驻方式，同一 `data_dir` 继续恢复。
 
+如果调用端通常发固定的输出上限，可在 Node 配置设置 `"workbuddy_resident_warm_output_tokens": 128000`，用该值预启宿主。这个字段只决定首次预热使用的环境变量。每条请求仍使用自己的输出上限，未传限额时也按原规则处理。请求有效上限与现有宿主不同时，Node 会先确认关闭，再用正确的上限启动。省略该字段时保持现有的默认预热行为。
+
 
 ## 一台电脑混合接入两个 Harness
 

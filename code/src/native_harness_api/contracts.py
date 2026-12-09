@@ -8,6 +8,7 @@ from .errors import ChannelError
 from .workbuddy_chat import MAX_REQUESTED_OUTPUT, OUTPUT_LIMIT_FIELD
 from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, TOOL_ERRORS, TOOL_REQUEST_FIELDS,
                                     allow_client_tools, client_call_id, valid_parent, valid_tool_request)
+from .workbuddy_token_usage import METERED_MODELS, measured_usage, openai_usage
 
 CONTRACT = "harness.invoke.v1"
 TASK_WAIT_MS = 2000
@@ -245,7 +246,12 @@ def completion(task):
                     "choices": [{"index": 0, "message": message, "finish_reason": finish}]}
         usage = result.get("usage")
         if usage != {"state": "unknown"}:
-            raise ChannelError("USAGE_NOT_SUPPORTED", accepted=True)  # measured usage is a later capability
+            if (binding['native_model'] not in METERED_MODELS or result.get('liveness') != 'stopped_confirmed'
+                    or result.get('model_evidence') != {'selected': binding['native_model'],
+                                                        'reported': binding['native_model']}
+                    or not measured_usage(usage)):
+                raise ChannelError("NATIVE_INVALID_RESULT", accepted=True)
+            response['usage'] = openai_usage(usage)
         if len(canonical(response).encode()) > MAX_RESULT_WIRE_BYTES:
             raise ChannelError("RESULT_TOO_LARGE", accepted=True)
         return response

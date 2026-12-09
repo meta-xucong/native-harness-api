@@ -98,6 +98,13 @@ class MultiRuntimeTests(unittest.TestCase):
         enabled = MultiHarnessConfig.from_value(dict(self.value, targets=[first, second], workbuddy_resident=True,
                                                      workbuddy_resident_center=True))
         self.assertTrue(enabled.workbuddy_resident_center)
+        warm = MultiHarnessConfig.from_value(dict(self.value, targets=[first], workbuddy_resident=True,
+                                                  workbuddy_resident_warm_output_tokens=128000))
+        self.assertEqual(warm.workbuddy_resident_warm_output_tokens, 128000)
+        for resident_mode, limit in ((False, 128000), (True, True), (True, 0), (True, 2**31)):
+            with self.assertRaisesRegex(ValueError, 'workbuddy_resident_warm_output_tokens'):
+                MultiHarnessConfig.from_value(dict(self.value, targets=[first], workbuddy_resident=resident_mode,
+                                                   workbuddy_resident_warm_output_tokens=limit))
         for resident, center in ((False, True), (True, "true")):
             with self.assertRaisesRegex(ValueError, 'workbuddy_resident_center'):
                 MultiHarnessConfig.from_value(dict(self.value, targets=[first], workbuddy_resident=resident,

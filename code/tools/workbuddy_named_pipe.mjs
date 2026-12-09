@@ -221,14 +221,17 @@ async function connectResident(launcher) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error('Invalid resident listener token');
   const pipe = '\\\\.\\pipe\\' + name;
   const sdk = join(dirname(launcher), 'package', 'lib', 'client', 'public.js');
+  const sdkStarted = performance.now();
   const { createClient } = await import(pathToFileURL(sdk));
-  const deadline = performance.now() + 30000;
+  const waitStarted = performance.now();
+  const deadline = waitStarted + 30000;
   while (!await isListening(pipe)) {
     if (performance.now() >= deadline) throw new Error('Resident listener failed to start');
     await delay(40);
   }
   await relay({ createClient, endpoint: { url: 'ws+unix:////./pipe/' + name + ':/rpc',
     headers: { Authorization: 'Bearer ' + token }, timeoutMs: 90000 },
+  startupTiming: { sdk_import_ms: waitStarted - sdkStarted, pipe_wait_ms: performance.now() - waitStarted },
   input: process.stdin, send: (message) => process.stdout.write(JSON.stringify(message) + '\n') });
 }
 

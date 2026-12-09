@@ -198,7 +198,8 @@ class OpenAIProvider:
         if stream:
             # Reserve the final error flush inside, never beyond, the budget.
             observe_deadline = deadline - min(.05, self.wait_seconds / 2)
-            return 200, EventStream(self._stream(task, context, observe_deadline), deadline), {}
+            include_usage = payload.get('stream_options', {}).get('include_usage', False)
+            return 200, EventStream(self._stream(task, context, observe_deadline, include_usage), deadline), {}
         try:
             while True:
                 self._check(task, context)
@@ -257,7 +258,7 @@ class OpenAIProvider:
             raise ChannelError(code, 409, accepted=True)
         time.sleep(min(self.poll_seconds, remaining))
 
-    def _stream(self, task, context, deadline):
+    def _stream(self, task, context, deadline, include_usage=False):
         bridge, identity, request_digest, frozen_binding, task_id = context
         client_tools = TOOLS_FIELD in task['request']['client_request']
         cursor, sent_parts, sent_length, sent_bytes = 0, [], 0, 0
@@ -271,10 +272,11 @@ class OpenAIProvider:
             last_heartbeat = now
             return b": observing\n\n"
 
+        base_chunk = {"id": "chatcmpl-" + task_id, "object": "chat.completion.chunk",
+                      "created": task["created"], "model": task["request"]["binding"]["model_alias"]}
+
         def chunk(delta, finish=None):
-            return sse({"id": "chatcmpl-" + task_id, "object": "chat.completion.chunk",
-                        "created": task["created"], "model": task["request"]["binding"]["model_alias"],
-                        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+            return sse({**base_chunk, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
         def suffix(text):
             nonlocal sent_length, sent_bytes
             size = len(text.encode("utf-8"))
@@ -351,6 +353,8 @@ class OpenAIProvider:
                     if message.get("refusal"):
                         yield chunk({"refusal": message["refusal"]})
                     yield chunk({}, final["choices"][0]["finish_reason"])
+                    if include_usage and 'usage' in final:
+                        yield sse({**base_chunk, 'choices': [], 'usage': final['usage']})
                     yield b"data: [DONE]\n\n"
                     return
                 self._pause(task, deadline)

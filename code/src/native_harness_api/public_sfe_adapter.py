@@ -18,6 +18,7 @@ from .stage_timing import timed_stage
 from .workbuddy_chat import OUTPUT_LIMIT_FIELD
 from .workbuddy_mcp_handoff import MCPHandoff
 from .workbuddy_tool_contract import TOOLS_FIELD, TOOL_ERRORS, valid_call
+from .workbuddy_token_usage import METERED_MODELS, measured_usage
 
 PENDING = {'outcome': 'pending', 'liveness': 'unknown', 'code': 'EXECUTION_UNCERTAIN'}
 
@@ -39,7 +40,12 @@ def project_workbuddy_node_result(value, model):
             opened = session.get('session_new_intent_issued')
             if type(opened) is bool and session.get('session_close_acknowledged') is opened:
                 return pre_prompt_abort_result(opened)
-    return project_result(value, model)
+    result = project_result(value, model)
+    if result['outcome'] == 'succeeded' and model in METERED_MODELS:
+        usage = value['session'].get('usage')
+        if measured_usage(usage):
+            result['usage'] = usage
+    return result
 
 
 def project_result(value, model):

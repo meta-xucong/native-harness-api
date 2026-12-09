@@ -63,8 +63,9 @@ def main():
 
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='native-provider-chain-')))
+        fixture_deepseek = 'deepseek-v4.1-flash' if args.client_tools else 'fixture-deepseek'
         if workbuddy:
-            bindings = (Binding('fixture-ds-binding', 1, 'workbuddy-deepseek-v4.1-flash', 'fixture-deepseek'),
+            bindings = (Binding('fixture-ds-binding', 1, 'workbuddy-deepseek-v4.1-flash', fixture_deepseek),
                         Binding('fixture-glm-binding', 1, 'workbuddy-glm-5.3-flash', 'fixture-glm'))
         else:
             bindings = (Binding('fixture-binding', 1, 'synthetic-basic', 'fake-model'),)
@@ -84,7 +85,7 @@ def main():
         provider_url = stack.enter_context(http_server(provider))
         calls = []
         if workbuddy:
-            from native_harness_api.public_sfe_adapter import PublicSfeAdapter
+            from native_harness_api.public_sfe_adapter import DurableNativeAdapter, project_workbuddy_node_result
             from native_harness_api.supervised_acp_transport import SupervisedACPTransport
             from native_harness_api.workbuddy_chat import CLI_OUTPUT_ENV, workbuddy_output_environment
             from native_harness_api.workbuddy_node_session import WorkBuddyNodeOwnedSession
@@ -112,7 +113,8 @@ def main():
                 result = synthetic_success()
                 result['session']['turn'].update(text=output, terminal_reason=stop_reason)
                 return result
-            fake = PublicSfeAdapter(root, bindings=bindings, invoke=invoke)
+            fake = DurableNativeAdapter(root, bindings=bindings,
+                                        resolve=lambda _: (invoke, project_workbuddy_node_result))
         else:
             fake = FakeHarness(root/'fake-native')
         runner = Runner(NodeClient(bridge_url, 'fixture-bridge-node-token'), Journal(root/'journal'), fake,
@@ -151,9 +153,9 @@ def main():
         if worker.is_alive() or faults:
             raise RuntimeError('Synthetic Node failed or did not stop')
         if workbuddy:
-            expected = [('fixture-deepseek', '100000'), ('fixture-glm', '4')]
+            expected = [(fixture_deepseek, '100000'), ('fixture-glm', '4')]
             if args.client_tools:
-                expected += [('fixture-deepseek', '100000')] * 3
+                expected += [(fixture_deepseek, '100000')] * 3
             assert [(call[0], call[1]) for call in calls] == expected, calls
             assert calls[0][2] == 'First isolated user prompt'
             history = json.loads(calls[1][2].split('\n', 1)[1])

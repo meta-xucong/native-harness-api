@@ -1,4 +1,4 @@
-"""Opt-in, local timings for a newly accepted task."""
+"""Opt-in, local timings for tasks and resident startup before admission."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -9,21 +9,22 @@ from threading import Lock
 import time
 
 
-_task_id = ContextVar('timing_task_id', default=None)
+_scope = ContextVar('timing_scope', default=None)
 _output_lock = Lock()
 
 
 def trace_enabled():
-    return _task_id.get() is not None
+    return _scope.get() is not None
 
 
 @contextmanager
 def trace_task(task_id, *, enabled):
-    token = _task_id.set(task_id if enabled else None)
+    # A null task ID describes the Node preparing before it knows the next offer.
+    token = _scope.set((task_id,) if enabled else None)
     try:
         yield
     finally:
-        _task_id.reset(token)
+        _scope.reset(token)
 
 
 def _emit(task_id, stage, event, **fields):
@@ -41,9 +42,10 @@ def _emit(task_id, stage, event, **fields):
 
 
 def begin_stage(stage, **fields):
-    task_id = _task_id.get()
-    if task_id is None:
+    scope = _scope.get()
+    if scope is None:
         return None
+    task_id, = scope
     _emit(task_id, stage, 'begin', **fields)
     return task_id, stage, time.monotonic_ns(), fields
 
@@ -56,8 +58,9 @@ def end_stage(timing, *, raised=False, **outcome):
 
 
 def record_stage(stage, *, elapsed_ms):
-    task_id = _task_id.get()
-    if task_id is not None:
+    scope = _scope.get()
+    if scope is not None:
+        task_id, = scope
         _emit(task_id, stage, 'end', elapsed_ms=round(elapsed_ms, 3), raised=False)
 
 
