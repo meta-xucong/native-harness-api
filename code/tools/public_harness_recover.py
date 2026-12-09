@@ -132,7 +132,7 @@ def confirm_account(identity):
     return input('确认这是你的账号（yes 后按回车）：').strip().lower() == 'yes'
 
 
-def main(assets_root, argv=None):
+def main(assets_root, argv=None, *, adapter_id=None):
     parser = argparse.ArgumentParser(description='恢复本工具原 WorkBuddy profile。使用官方保存的登录状态。')
     parser.add_argument('--profile', required=True, type=Path)
     parser.add_argument('--known-target-config', type=Path,
@@ -140,7 +140,7 @@ def main(assets_root, argv=None):
     args = parser.parse_args(argv)
     if not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
         parser.error('请在 Windows 终端运行恢复命令。')
-    assets = verify_node_runtime_assets(assets_root)
+    assets = verify_node_runtime_assets(assets_root, **({'adapter_id': adapter_id} if adapter_id else {}))
     print('正在恢复原 profile。WorkBuddy 可能续期并写回账号状态。', flush=True)
     try:
         profile = open_profile(args.profile)

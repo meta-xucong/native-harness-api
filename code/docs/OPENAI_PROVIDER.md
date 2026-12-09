@@ -1,6 +1,6 @@
 # 原生 Sub2API 普通 OpenAI 上游接入
 
-本入口只改 Native Harness。原生 Sub2API 无需专制分支、私有 header 或数据库扩展；Node、Bridge 单账本、WorkBuddy/Codex 原生执行保留。
+Sub2API 使用标准 OpenAI / API Key 账号。Native 自己运行 Provider、Ledger 和 Windows Node。生产部署入口见 [Native Harness 独立部署](DEPLOYMENT_CHAIN.zh-CN.md)。
 
 **范围：单可信资源域、单 Node 总槽 1、非收费试验。** 只支持一个 user 纯文本 message，非流式或标准 SSE，不是完整模型 API。真实账号、模型、用户部署与商业许可未验收。代码及测试状态见 [本次测试记录](OPENAI_PROVIDER_TESTS.md)；设计见 [蓝图](../../blueprint/NATIVE-OPENAI-PROVIDER-BLUEPRINT.md)。
 
@@ -9,7 +9,7 @@
 已有 `windows-node.json` 的用户继续选择原配置恢复，不重新登录/生成部署身份/删除 journal。新连接向导默认生成普通 provider，不再询问 Sub2API 用户或 Key 数字 ID。生成结果：
 
 - 本机保留 `windows-node.json` 与 `deployment-identities.json`，使用原 Node 单槽及任务目录。
-- 服务端配置 `bridge.json`、`facade.json`；`openai-provider.json` 是无秘密的操作说明，**不是 Sub2API 账号导入文件**。
+- 服务端配置 `native-ledger.json`、`facade.json`。`openai-provider.json` 是无秘密的操作说明。
 - 新 Facade 是 `ingress:"openai"`、默认 `wait_seconds:2700`（45 分钟，上限 7200 秒）；owner 是固定 provider 资源域，不是终端用户。新生成的 WorkBuddy target 执行上限默认为2400秒（40分钟，最大3600）；Codex和旧非Provider配置仍为120秒。缺省 ingress 的旧 Facade 仍走原私有合同及 10 秒默认等待。
 - 所有准入默认关闭。账号/官方资产/模型绑定由已有本机流程核验；生成文件不会部署、创建密钥或调用模型。
 
@@ -17,7 +17,7 @@
 
 ## 服务端配置
 
-使用当前 Native 源码及已审 Bridge `c63479e135ac49d7a25a1c0d261b647d16679dbe`。此版本包含 WorkBuddy 发送提示词前已确认停止的回执支持，可配合原生 Sub2API。
+使用本仓库 [Native Ledger](NATIVE_TASK_LEDGER.md) 和 Facade。首次部署从生成的 `native-ledger.json` 初始化空账本；已有部署用原账本启动。旧 Bridge 快照使用显式迁移命令读取。
 
 在服务的受控环境中配置原有 `NATIVE_BRIDGE_SOURCE_TOKEN` 和 `NATIVE_FACADE_TOKEN`，两者必须不同；Node 使用独立的 `NATIVE_BRIDGE_NODE_TOKEN`。工具不生成、保存、打印或复制密钥。
 
@@ -26,9 +26,9 @@ cd native-harness-api/code
 PYTHONPATH=src python -m native_harness_api.runtime facade --config /operator/path/facade.json
 ```
 
-配置示例为 `code/examples/openai-provider-facade.example.json`。必须复制自己已生成且三方一致的绑定，不把示例 model/binding 当成真实型号。Bridge 的 `accepting_new_tasks` 与 `harness.accepting_new`、Facade 的 `accepting_new` 由操作者在准备好后显式打开，Node 沿用原配置及本机授权。不要改 production/多槽限制。
+配置示例为 `code/examples/openai-provider-facade.example.json`。Provider、Ledger 和 Node 应使用同一份部署生成的模型绑定。准备就绪后显式开启 Ledger 的 `harness.accepting_new` 和 Facade 的 `accepting_new`，Node 沿用原配置及本机授权。
 
-Facade 只监听 `127.0.0.1:8790`。使用既有反向代理提供 HTTPS，流式时关闭代理缓冲。完整响应预算默认45分钟、允许配置至2小时；调用端和中间层必须维持连接覆盖该预算。流式空闲时 Provider 每15秒发注释保活，代理读取空闲超时需大于此间隔。观察预算到期只停止 HTTP 等待，不取消已经受理的任务。普通 Sub2API 不透传 `Idempotency-Key`，超时后不要直接重发；先查原任务，不能依靠换 key 恢复。**Sub2API 容器的 127.0.0.1 通常不是宿主机**，Base URL 必须从该容器可达。旧 `facade-sidecar.example.yaml` / 三仓源码包是专用渠道历史方案，不是本普通入口的必需配置。
+Facade 只监听 `127.0.0.1:8790`。用 [Native 反代片段](../deploy/native-harness.nginx.example.conf) 提供容器可达的 HTTPS，流式时关闭代理缓冲。完整响应预算默认 45 分钟，可配置至 2 小时。调用端和中间层应覆盖该预算，代理空闲超时须超过 15 秒的保活间隔。观察超时或断线后先查原任务；已受理任务仍按原授权收尾。普通 Sub2API 不透传 `Idempotency-Key`。
 
 ## 原生 Sub2API 管理界面
 
@@ -57,7 +57,33 @@ Facade 只监听 `127.0.0.1:8790`。使用既有反向代理提供 HTTPS，流�
 
 支持 n缺省或1；stream缺省/false返回JSON。未知参数、system/developer、多轮、tools、图片/音频、采样参数返回400，不静默忽略。`/v1/responses`为404。
 
-原生 Sub2API会自动加入 `stream_options.include_usage=true`，Native接受它，但真实完整用量仍unknown，**不会输出伪造的usage或零token**。从流式请求切换到同键 `stream:false` 权威恢复时，可以保留这一选项；Provider 忽略它并回读同一结果。Sub2API当前内部会把缺失计量记为零值；它不是Native测量证据，也不代表已具备准确计费。
+### WorkBuddy 文本兼容
+
+在使用固定 WorkBuddy Node Harness 的部署上，可在 Native `facade.json` 的普通 OpenAI 入口设置 `"workbuddy_chat": true`。升级 Facade、Native Ledger 和本机 Node 后再启用。原来的 404token 用户 Key、Sub2API 普通 Provider、WorkBuddy 登录及模型别名继续使用。
+
+- `max_tokens` 和 `max_completion_tokens` 接受正整数。两个字段同时给出不同值会拒绝。原值冻结在 Native 任务摘要内，本机按官方 `CODEBUDDY_CODE_MAX_OUTPUT_TOKENS` 设置进程级上限。固定包把该值钳在 100000 内，并与模型上限取较小值。它约束 WorkBuddy 的底层模型请求，不能当作包含多次内部调用或推理在内的整轮精确 Token 和扣费上限。 [WorkBuddy 官方环境变量](https://www.workbuddy.cn/docs/cli/env-vars)
+- 有效上限相同时，常驻模式继续复用同一个宿主。改变有效上限时，确认原宿主清理后再启动新宿主，然后领单。无上限请求沿用之前的默认行为。
+- WorkBuddy 确认原轮次因上限停止、有文本且进程清理成功时，JSON 和 SSE 返回 `finish_reason: "length"`。SSE 完成后发 `[DONE]`。上限终止但无文本时返回明确问题，缺失终态或清理证据仍按原规则处理。
+- 支持纯文本 `system`、`developer` 和多轮历史，将原消息内容和角色写入一次原生 prompt 的会话记录。WorkBuddy 自带规则仍生效，角色记录属于输入上下文。`store: false` 表示不用存储式 completion，Native 自身的任务记录仍照常保留。
+- 默认的文本兼容模式对客户端函数返回 `CLIENT_TOOLS_UNSUPPORTED`。需要 DSH 工具回合时，在同一 Native Facade 上另设 `"workbuddy_client_tools": true`。两项开关均为 Native 配置，使用原 WorkBuddy 登录、404token 用户 Key、Sub2API Provider 和模型映射。
+
+### WorkBuddy 客户端工具回合
+
+Native 通过 WorkBuddy 官方 ACP 的 `session/new.mcpServers` 挂接本机临时 MCP 服务。它公布本轮 DSH 的函数和参数 schema。WorkBuddy 的 `tools/call` 只登记提案并返回交接回执。原生轮次结束、会话关闭、进程清理和账本写入得到确认后，Provider 才返回带稳定 ID 的 `tool_calls`，由 DSH 执行工具。带工具目录的 SSE 将正文保留到终态，防止把 WorkBuddy 的内部交接回执当成用户答案。 [ACP 会话与 MCP](https://agentclientprotocol.com/protocol/v1/session-setup) · [MCP 工具协议](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+
+如果 WorkBuddy 发起 `session/request_permission`，Native 核对同一会话和官方轮次的完整 `tool_call_update` 通知。固定 beta.16 在该通知保留 `toolCallId`、`rawInput` 和工具全名，Native 也接受同样完整的 `tool_call`。调用 ID、临时 MCP 服务的完整工具名、已通过鉴权读取的目录和完整参数一致后，Native 才选择一次 `allow_once`。权限请求先到时最多等待 1 秒，等待期间 MCP 拒绝提案。已结束或证据冲突的工具调用无法再次授权。授权只允许 WorkBuddy 把提案送到本轮 Native 临时服务，DSH 仍负责实际执行。证据缺失、沙箱审批或只有永久选项时，Native 取消当前轮次。收到官方终态、关闭和进程清理证据后返回 `CLIENT_TOOL_PERMISSION_DENIED`，否则保留未知状态。 [WorkBuddy MCP 权限规则](https://www.workbuddy.cn/docs/cli/permissions#mcp-工具)
+
+固定 beta.16 也会在工具事件中使用 `DeferExecuteTool`，其 `rawInput` 为 `{toolName, params}`。同一调用 ID 的权限请求只包含内层参数。Native 只识别这个字段结构，并继续按该轮临时 MCP 服务的完整工具名和内层参数核对，外层调度工具本身不会取得权限。
+
+DSH 回传 `role: "tool"` 后，Native 以原模型、资源域、原调用 ID、函数名和参数核对已提交的工具提案。结果纳入后续 Native prompt，同一调用 ID 的相同续接内容复读同一个任务，改动内容返回冲突。Native 不执行 DSH 的函数。重复 MCP 提案共享一个结果，续接中的同名同参数提案不会再次发给 DSH。首次请求仍遵循普通 Sub2API 的观察和幂等边界，跨独立请求或客户端自行重跑无法保证去重。
+
+当前每轮向 DSH 交接一个普通函数，后续可继续发起不同函数。支持 `auto`、`none`、`required` 和指定函数。多个不同提案、缺少目录证据、以及无法证明终态的交接各有明确状态。`strict: true`、非函数工具和非文本工具结果未纳入这一合同。工具定义和历史也受原请求大小上限约束。WorkBuddy 原有本机工具和审批沿用既有规则。
+
+固定 WorkBuddy Node 的 DeepSeek-V4.1-Flash、GLM-5.3-Flash 路由每个 Native 请求创建一个新会话。`usage_update._meta.usage` 的 `codebuddy.ai/messageId` 按会话和轮次关联完整 `agent_message` 上的 `codebuddy.ai/modelRequestId` 或其同值别名 `codebuddy.ai/llmMessageId`，从同一个模型请求取得 `responseModelId`。`agent_message.messageId` 是显示消息身份。按模型请求去重后，逐笔分项与同轮会话终态快照核对。
+
+原生选模、逐笔实际模型、原生终态、会话关闭与进程清理均确认，且各项 Token 对账一致时，Native Ledger 在终态 `usage.requests` 保存每笔的脱敏请求标识、实际响应模型和四项 Token。缺少响应模型、模型与计价路由不同、子代理或计数冲突时保留 `unknown`。固定 SDK 在上游模型与请求 ID 相同以及上游未报告模型两种情况下都可能省略 `responseModelId`，此时按选模值计价会失去可核验性。缓存命中使用原始命中和明细。通用缓存读字段的零值可能与真实命中不同。
+
+已核对用量随每个请求的终态入账。非流式响应含标准 `usage`，流式请求设置 `stream_options.include_usage=true` 时，在结束原因之后、`[DONE]` 之前发一条 `choices: []` 的用量帧。`prompt_tokens` 包含缓存读写，`prompt_tokens_details.cached_tokens` 与 `cache_write_tokens` 各自表示缓存读和写；计价的未命中输入为 `prompt_tokens - cached_tokens - cache_write_tokens`。工具提案与工具结果续接属于两个 Native 请求，各发各自的用量。同键回读复用已入账结果。历史 `unknown` 结果仍省略 `usage`，也不填零；若下游显示零，需以有无原生回执为准。
 
 下游请求必须带`stream:true`才会获得SSE；请求`stream:false`仍返回JSON，Provider不会强制改变OpenAI响应形状。WorkBuddy 对尾部追加内容发 v2 `text_delta`，经 Bridge 增量事件页投影成标准`choices.delta`；发生更正时使用完整`text_snapshot`，仍执行前缀检查。事件到达后，Provider每250ms观察一次并输出；无新正文时最多每15秒发注释保活。它不是厂商原始token流。Native 每任务最多保存4096条、16 MiB事件，事件存储总量64 MiB；ACP读取最多65536帧/64 MiB，单帧262144字节；最终文本仍有262144 UTF-8字节上限。Native reducer避免每个小chunk反复拼接整段文本，事件泵会合并尚未发送的相邻增量。执行配置默认40分钟，上限60分钟；Provider默认观察45分钟，最大2小时。客户端断线或观察等待结束不会取消/重发任务，同一幂等键可只读恢复。上述都是明确的有限预算，不代表任意高频输出都保证持续30分钟。快照缩短/改写或最终不一致时返回`NATIVE_STREAM_REWRITE_REQUIRED`错误然后关闭，无finish_reason、usage或[DONE]。终态验证成功才输出stop与[DONE]。心跳/状态只在注释中，普通SDK可能不显示；工具审批仍在本机，不会自动放行。原生Sub2API可能追加截断错误，不应把EOF或临时文字当完整成功。
 

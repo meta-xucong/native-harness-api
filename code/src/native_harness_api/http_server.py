@@ -95,7 +95,7 @@ def make_server(application, host="127.0.0.1", port=0, *, exclusive=False):
                     frames.close()
                     self.close_connection = True
                 return
-            encoded = canonical(body).encode()
+            encoded = b'' if body is None and status in (202, 204, 405) else canonical(body).encode()
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")

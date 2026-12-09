@@ -257,7 +257,7 @@ class SafeParser(argparse.ArgumentParser):
     def error(self, message): raise ValueError('ARGUMENTS_REJECTED')
 
 
-def main(argv=None, *, node_runtime=False):
+def main(argv=None, *, node_runtime=False, adapter_id=None):
     parser = SafeParser(description=__doc__)
     parser.add_argument('--assets-root',type=Path)
     parser.add_argument('--profile',type=Path)
@@ -277,7 +277,7 @@ def main(argv=None, *, node_runtime=False):
         from public_harness_runtime_assets import verify_runtime_assets, verify_node_runtime_assets
         from public_harness_login_profile import open_profile
         if node_runtime:
-            adapter = PIPE_ADAPTER_ID if args.named_pipe else ADAPTER_ID
+            adapter = adapter_id or (PIPE_ADAPTER_ID if args.named_pipe else ADAPTER_ID)
             assets = verify_node_runtime_assets(args.assets_root, adapter_id=adapter)
         else:
             assets = verify_runtime_assets(args.assets_root)

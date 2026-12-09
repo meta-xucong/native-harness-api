@@ -1,13 +1,7 @@
-"""Real Render Bridge/Facade/Node sockets, synthetic executor only.
-
-Run explicitly with the checked-out Bridge src on PYTHONPATH and its declared
-dependencies installed. Import failure is NOT a skipped or passed integration.
-No tests.fakes gateway/ledger is imported or started here.
-"""
+"""Real Native Ledger, Facade and Node sockets with a synthetic executor."""
 from contextlib import contextmanager, ExitStack
 from dataclasses import replace
 from pathlib import Path
-import socket
 import json
 import os
 import subprocess
@@ -17,18 +11,15 @@ import threading
 import time
 import unittest
 
-import uvicorn
-from render_bridge.api import create_app
-from render_bridge.domain import BridgeStore, SourceScope
-from render_bridge.harness import HarnessConfig, HarnessBinding
-from render_bridge.node_api import NodeScope
-
 from native_harness_api.adapters import FakeHarness
 from native_harness_api.bridge_client import BridgeClient, NodeClient, HTTPTransport
 from native_harness_api.contracts import Binding, digest
 from native_harness_api.errors import ChannelError
 from native_harness_api.facade import Facade, Service
 from native_harness_api.http_server import make_server
+from native_harness_api.ledger_contract import HarnessConfig, HarnessBinding
+from native_harness_api.ledger_http import LedgerHTTP
+from native_harness_api.ledger_store import NativeLedger
 from native_harness_api.node import Journal, NodePolicy, Runner
 from native_harness_api.runtime import node_tick
 
@@ -38,30 +29,8 @@ FACADE_TOKEN = "test-only-p1b-facade-token"
 
 
 @contextmanager
-def bridge_server(app):
-    with socket.socket() as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("127.0.0.1", 0))
-        server = uvicorn.Server(uvicorn.Config(app, log_level="critical", access_log=False, lifespan="off"))
-        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-        thread.start()
-        try:
-            deadline = time.monotonic() + 5
-            while not server.started and thread.is_alive() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            if not server.started:
-                raise RuntimeError("Real Bridge HTTP server failed to start")
-            yield f"http://127.0.0.1:{sock.getsockname()[1]}"
-        finally:
-            server.should_exit = True
-            thread.join(5)
-            if thread.is_alive():
-                raise RuntimeError("Real Bridge HTTP server did not stop")
-
-
-@contextmanager
-def facade_server(facade):
-    with make_server(facade) as server:
+def http_server(application):
+    with make_server(application) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -71,7 +40,7 @@ def facade_server(facade):
             thread.join(5)
 
 
-class RealBridgeTests(unittest.TestCase):
+class NativeLedgerHTTPTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
@@ -80,16 +49,12 @@ class RealBridgeTests(unittest.TestCase):
         self.harness_config = HarnessConfig(source_id="fixture-source", workspace_id="fixture-workspace",
             ledger_instance="fixture-ledger", node_id="fixture-node", executor_instance="fixture-executor",
             allowed_owners=(("tenant-1", "key-1"),), bindings=(HarnessBinding(**self.binding.wire()),), accepting_new=True)
-        self.store = BridgeStore(self.root / "bridge.sqlite", self.root / "artifacts",
-                                dispatch_mode="node_pull", harness=self.harness_config)
-        self.app = create_app(store=self.store,
-            source_tokens={SOURCE_TOKEN: SourceScope("fixture-source", "fixture-workspace")},
-            node_tokens={NODE_TOKEN: NodeScope("fixture-source", "fixture-workspace", "fixture-node", "fixture-executor")})
-        self.bridge_url = self.stack.enter_context(bridge_server(self.app))
+        self.store = NativeLedger.initialize(self.root / "ledger.sqlite", self.harness_config)
+        self.bridge_url = self.stack.enter_context(http_server(LedgerHTTP(self.store, SOURCE_TOKEN, NODE_TOKEN)))
         self.bridge = BridgeClient(self.bridge_url, SOURCE_TOKEN, "fixture-ledger")
         self.service = Service("fixture-source", self.bridge, {self.binding.model_alias: self.binding}, True)
         self.facade = Facade({FACADE_TOKEN: self.service}, wait_seconds=0, mode="p1b_integration")
-        self.facade_url = self.stack.enter_context(facade_server(self.facade))
+        self.facade_url = self.stack.enter_context(http_server(self.facade))
         self.http = HTTPTransport(self.facade_url, FACADE_TOKEN)
         self.fake = FakeHarness(self.root / "synthetic-native")
         self.runner = Runner(NodeClient(self.bridge_url, NODE_TOKEN), Journal(self.root / "journal"), self.fake,
@@ -145,7 +110,7 @@ class RealBridgeTests(unittest.TestCase):
         node_tick(self.runner)
         value = self.send()
         self.facade.services[FACADE_TOKEN] = replace(self.service, accepting_new=False, bindings={})
-        self.store.accepting_new_tasks = False
+        self.store.harness = replace(self.store.harness, accepting_new=False)
         self.assertEqual(self.send(admission=False), value)
         self.expect("NEW_ADMISSION_DISABLED", lambda: self.send(operation="operation-2"))
         self.assertEqual(self.fake.start_count, 1)
@@ -200,7 +165,7 @@ class RealBridgeTests(unittest.TestCase):
         client = self.runner.client
         real_start = client.start
         def lost_start(*args):
-            real_start(*args)  # The real Bridge durably grants before ACK loss.
+            real_start(*args)  # The ledger durably grants before ACK loss.
             raise TimeoutError("Injected response loss")
         client.start = lost_start
         self.assertEqual(node_tick(self.runner)["liveness"], "unknown")

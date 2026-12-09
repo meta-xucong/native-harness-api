@@ -1,4 +1,4 @@
-"""Actual Bridge+Facade HTTP and shared Node slot, self-authored executor only."""
+"""Native Ledger and Facade HTTP with a shared Node slot and synthetic executor."""
 from contextlib import ExitStack
 from dataclasses import replace
 import json
@@ -8,14 +8,16 @@ import tempfile
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
 from prepare_native_deployment import build_plan
-from render_bridge.runtime import RuntimeConfig as BridgeRuntime
 from native_harness_api.runtime import RuntimeConfig, node_tick
 from native_harness_api.bridge_client import NodeClient, HTTPTransport
 from native_harness_api.node import NodePolicy, Journal, Runner
 from native_harness_api.public_sfe_adapter import PublicSfeAdapter
 from native_harness_api.contracts import digest
 from native_harness_api.errors import ChannelError
-from test_real_bridge import bridge_server, facade_server
+from native_harness_api.ledger_contract import HarnessConfig
+from native_harness_api.ledger_http import LedgerHTTP
+from native_harness_api.ledger_store import NativeLedger
+from test_native_ledger_http import http_server
 
 
 def synthetic_success():
@@ -27,16 +29,17 @@ class RealMultipleModelsTests(unittest.TestCase):
             root=Path(stack.enter_context(tempfile.TemporaryDirectory()))
             spec={'bridge_origin':'https://bridge.example.com','user_id':7,'api_key_id':9,
                   'models':[{'model_alias':'workbuddy-a','native_model':'model-a'},{'model_alias':'workbuddy-b','native_model':'model-b'}],
-                  'windows_bundle_root':'C:/Client','windows_profile_root':'C:/Profile','bridge_data_dir':str(root/'state')}
+                  'windows_bundle_root':'C:/Client','windows_profile_root':'C:/Profile','bridge_data_dir':'/var/lib/native-test'}
             plan=build_plan(spec)
-            plan['bridge.json']['accepting_new_tasks']=True;plan['bridge.json']['harness']['accepting_new']=True
+            plan['native-ledger.json']['harness']['accepting_new']=True
             plan['facade.json']['accepting_new']=True;plan['facade.json']['wait_seconds']=0
             for name,value in plan.items():(root/name).write_text(json.dumps(value))
-            app=BridgeRuntime.load(root/'bridge.json').build_app({'BRIDGE_SOURCE_TOKEN':'s'*32,'BRIDGE_NODE_TOKEN':'n'*32})
-            url=stack.enter_context(bridge_server(app))
+            harness = HarnessConfig.from_dict(plan['native-ledger.json']['harness'])
+            ledger = NativeLedger.initialize(root / 'ledger.sqlite', harness)
+            url = stack.enter_context(http_server(LedgerHTTP(ledger, 's'*32, 'n'*32)))
             config=replace(RuntimeConfig.load(root/'facade.json'),bridge_url=url)
             facade=config.facade({'NATIVE_BRIDGE_SOURCE_TOKEN':'s'*32,'NATIVE_FACADE_TOKEN':'f'*32})
-            http=HTTPTransport(stack.enter_context(facade_server(facade)),'f'*32)
+            http=HTTPTransport(stack.enter_context(http_server(facade)),'f'*32)
             calls=[];(root/'evidence').mkdir()
             def invoke(**kw):calls.append(kw['model_id']);return synthetic_success()
             adapter=PublicSfeAdapter(root/'evidence',bindings=config.configured_bindings,invoke=invoke)

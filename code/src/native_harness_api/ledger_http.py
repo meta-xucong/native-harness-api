@@ -4,7 +4,7 @@ import re
 from threading import Condition
 import time
 
-from .contracts import TASK_WAIT_MS
+from .contracts import MAX_RESULT_WIRE_BYTES, TASK_WAIT_MS
 from .errors import ChannelError
 from .http_server import bearer, single_header
 from .ledger_events import MAX_EVENT_WIRE_BYTES
@@ -16,7 +16,7 @@ EVENTS = re.compile(SOURCE + rf'/tasks/({ID})/harness-events\?after=(0|[1-9][0-9
 
 
 class LedgerHTTP:
-    max_body_bytes = MAX_EVENT_WIRE_BYTES + 4096
+    max_body_bytes = max(MAX_EVENT_WIRE_BYTES, MAX_RESULT_WIRE_BYTES) + 4096
 
     def __init__(self, store, source_token, node_token):
         if (source_token == node_token or any(type(token) is not str or not 16 <= len(token) <= 4096

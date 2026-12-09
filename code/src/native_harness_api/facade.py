@@ -1,4 +1,4 @@
-"""Stateless, authenticated CC observer; the Bridge remains task authority."""
+"""Stateless, authenticated CC observer; the ledger owns task state."""
 from dataclasses import dataclass
 from collections.abc import Mapping
 import hmac
@@ -6,6 +6,9 @@ import time
 from .contracts import Identity, Binding, identifier, normalize_request, digest, envelope, checked_task, completion
 from .errors import ChannelError
 from .http_server import bearer, single_header
+from .text_adapters import TEXT_ALIAS_PREFIXES
+from .workbuddy_chat import OUTPUT_LIMIT_FIELD
+from .workbuddy_tool_contract import TOOL_REQUEST_FIELDS
 
 
 @dataclass(frozen=True)
@@ -48,7 +51,7 @@ class Facade:
         for alias, binding in values.items():
             if (not isinstance(alias, str) or not isinstance(binding, Binding)
                     or alias != binding.model_alias
-                    or not alias.startswith(("workbuddy-", "codex-") if mode == "harness_local_trial" else ("workbuddy-" if trial else "synthetic-"))
+                    or not alias.startswith(TEXT_ALIAS_PREFIXES if mode == "harness_local_trial" else ("workbuddy-" if trial else "synthetic-"))
                     or (binding.native_model.startswith("fake-") if trial else not binding.native_model.startswith("fake-"))):
                 raise ValueError("Binding keys and model aliases must match the explicit execution mode")
         return values
@@ -92,6 +95,10 @@ class Facade:
             # A nonzero cursor can only refer to a previously admitted task.
             if cursor:
                 admission = "false"
+        if isinstance(payload, dict):
+            private = ({OUTPUT_LIMIT_FIELD} | TOOL_REQUEST_FIELDS).intersection(payload)
+            if private:
+                raise ChannelError("UNSUPPORTED_PARAMETER", 400, param=sorted(private)[0])
         request = normalize_request(payload)
         request_digest = digest(request)
         task = service.bridge.lookup(identity.origin_key)

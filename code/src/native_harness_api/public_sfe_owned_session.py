@@ -154,6 +154,7 @@ class PublicSfeOwnedSession:
             self._fail('INVALID_FRAME')
 
     def _pump_until(self, predicate, deadline, *, honor_turn=True, cancellation=None):
+        poll_permission = getattr(self.protocol, 'poll_tool_permission', None)
         while not predicate():
             if self._io_fault:
                 self._fail(self._io_fault)
@@ -163,6 +164,10 @@ class PublicSfeOwnedSession:
                 return False
             if self.eof or time.monotonic() >= deadline:
                 return False
+            if poll_permission is not None:
+                pending = poll_permission()
+                if pending and not self._send(pending, self._send_deadline):
+                    return False
             try:
                 self._dispatch(self._frames.get(timeout=min(.02, max(0, deadline-time.monotonic()))))
             except queue.Empty:
@@ -183,7 +188,8 @@ class PublicSfeOwnedSession:
 
     def _begin_close(self, deadline):
         coordinator = self.protocol.coordinator
-        if coordinator.reducer is not None and not coordinator.reducer.evidence()['terminal_observed']:
+        if (coordinator.reducer is not None and not coordinator.reducer.cancel_requested
+                and not coordinator.reducer.evidence()['terminal_observed']):
             self._send(self.protocol.cancel(), deadline)
         if coordinator.session_id is not None:
             if self._send(self.protocol.close_session(), deadline):
@@ -201,7 +207,7 @@ class PublicSfeOwnedSession:
         return c.session_id is None or c.close_acknowledged
 
     def run(self, command, cwd, env, *, workspace, model_id, prompt,
-            expected_account_digest, timeout=120, cleanup_timeout=10, cancellation=None, on_event=None):
+            expected_account_digest, timeout=120, cleanup_timeout=10, cancellation=None, on_event=None, mcp_handoff=None):
         if self._attempted:
             raise ValueError('SINGLE_ATTEMPT_ONLY')
         self._attempted = True
@@ -211,7 +217,9 @@ class PublicSfeOwnedSession:
         if cancellation is not None and not isinstance(cancellation, threading.Event):
             raise ValueError('THREADING_EVENT_REQUIRED')
         deadline = time.monotonic() + timeout
-        self.protocol = self._make_protocol(deadline=deadline, expected_account_digest=expected_account_digest, on_event=on_event)
+        options = {} if mcp_handoff is None else {'mcp_handoff': mcp_handoff}
+        self.protocol = self._make_protocol(deadline=deadline, expected_account_digest=expected_account_digest, on_event=on_event,
+                                            **options)
         if cancellation is not None and cancellation.is_set():
             return {'outcome': 'cancelled', 'fault': None, 'session': self.protocol.evidence(),
                     'launch_attempted': False, 'cleanup_not_required': True,

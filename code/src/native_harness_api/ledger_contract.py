@@ -9,12 +9,17 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError, model_validator
 
+from .contracts import MAX_RESULT_WIRE_BYTES
 from .errors import ChannelError
+from .text_adapters import TEXT_ALIAS_PREFIXES
+from .workbuddy_chat import MAX_REQUESTED_OUTPUT
+from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, allow_client_tools, valid_call,
+                                    valid_parent, valid_tool_request)
+from .workbuddy_token_usage import MAX_USAGE_REQUESTS, METERED_MODELS, measured_usage
 
 CONTRACT = 'harness.invoke.v1'
 MAX_REQUEST_BYTES = 65536
 MAX_RESULT_BYTES = 262144  # Aggregate decoded UTF-8 output text, not JSON framing.
-MAX_RESULT_WIRE_BYTES = 6 * MAX_RESULT_BYTES + 4096
 ID = Annotated[StrictStr, Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$')]
 DIGEST = Annotated[StrictStr, Field(pattern=r'^[0-9a-f]{64}$')]
 
@@ -81,11 +86,21 @@ class ClientRequest(Strict):
     messages: Annotated[list[Message], Field(min_length=1, max_length=64)]
     stream: StrictBool
     n: Annotated[StrictInt, Field(ge=1, le=1)]
+    workbuddy_max_output_tokens: Annotated[StrictInt, Field(ge=1, le=MAX_REQUESTED_OUTPUT)] | None = Field(
+        default=None, exclude_if=lambda limit: limit is None)
+    workbuddy_client_tools: dict | None = Field(default=None, exclude_if=lambda tools: tools is None)
+    workbuddy_tool_parent: dict | None = Field(default=None, exclude_if=lambda parent: parent is None)
 
     @model_validator(mode='after')
     def supported(self):
         if self.stream or self.messages[-1].role != 'user':
             raise ValueError('Unsupported request')
+        if ('workbuddy_max_output_tokens' in self.model_fields_set
+                and (self.workbuddy_max_output_tokens is None or not self.model.startswith('workbuddy-'))):
+            raise ValueError('Output limit requires WorkBuddy and a positive value')
+        for field, validate in ((TOOLS_FIELD, valid_tool_request), (PARENT_FIELD, valid_parent)):
+            if field in self.model_fields_set and (not self.model.startswith('workbuddy-') or not validate(getattr(self, field))):
+                raise ValueError('Invalid WorkBuddy client tool contract')
         return self
 
 
@@ -150,6 +165,7 @@ class Block(Strict):
 
 class NativeCompletion(Strict):
     confirmed: StrictBool
+    stop_reason: Literal['max_tokens'] | None = Field(default=None, exclude_if=lambda reason: reason is None)
 
     @model_validator(mode='after')
     def confirmed_native(self):
@@ -167,18 +183,48 @@ class UnknownUsage(Strict):
     state: Literal['unknown']
 
 
+class UsageCounts(Strict):
+    input_tokens: StrictInt
+    output_tokens: StrictInt
+    cache_read_tokens: StrictInt
+    cache_write_tokens: StrictInt
+
+
+class ModelUsageReceipt(UsageCounts):
+    request_evidence_id: DIGEST
+    response_model: ID
+
+
+class MeasuredUsage(UsageCounts):
+    state: Literal['measured']
+    requests: Annotated[list[ModelUsageReceipt], Field(min_length=1, max_length=MAX_USAGE_REQUESTS)] | None = Field(
+        default=None, exclude_if=lambda receipts: receipts is None)
+
+
 class HarnessResult(Strict):
     outcome: Literal['succeeded', 'failed', 'cancelled']
     liveness: Literal['unknown', 'stopped_confirmed']
     output_blocks: Annotated[list[Block], Field(max_length=32)]
     native_completion: NativeCompletion
     model_evidence: ModelEvidence
-    usage: UnknownUsage
-    code: Literal['NATIVE_FAILED', 'MODEL_MISMATCH', 'NATIVE_EMPTY_RESULT'] | None = None
+    usage: UnknownUsage | MeasuredUsage
+    code: Literal['NATIVE_FAILED', 'MODEL_MISMATCH', 'NATIVE_EMPTY_RESULT',
+                  'CLIENT_TOOL_HANDOFF_MISSING', 'CLIENT_TOOL_HANDOFF_CONFLICT', 'CLIENT_TOOL_HANDOFF_INCOMPLETE',
+                  'CLIENT_TOOL_PERMISSION_DENIED'] | None = None
+    client_tool_call: dict | None = Field(default=None, exclude_if=lambda call: call is None)
 
     @model_validator(mode='after')
     def valid_terminal(self):
-        if self.outcome == 'succeeded' and (not self.output_blocks or self.code is not None):
+        if isinstance(self.usage, MeasuredUsage) and (
+                self.outcome != 'succeeded' or self.liveness != 'stopped_confirmed'
+                or self.model_evidence.selected not in METERED_MODELS
+                or self.model_evidence.reported != self.model_evidence.selected
+                or not measured_usage(self.usage.model_dump(), model=self.model_evidence.selected)):
+            raise ValueError('Invalid measured WorkBuddy usage')
+        if self.client_tool_call is not None and (not valid_call(self.client_tool_call) or self.output_blocks
+                or self.outcome != 'succeeded' or self.liveness != 'stopped_confirmed' or self.native_completion.stop_reason):
+            raise ValueError('Invalid client tool proposal')
+        if self.outcome == 'succeeded' and ((not self.output_blocks and self.client_tool_call is None) or self.code is not None):
             raise ValueError('Success requires genuine output')
         if self.outcome != 'failed' and self.code is not None:
             raise ValueError('Error code on nonfailure')
@@ -244,7 +290,7 @@ class HarnessConfig:
         if self.execution_mode not in {"synthetic", "workbuddy_local_trial", "harness_local_trial"}:
             raise ValueError("Unknown harness execution mode")
         trial = self.execution_mode in {"workbuddy_local_trial", "harness_local_trial"}
-        prefixes = ("workbuddy-", "codex-") if self.execution_mode == "harness_local_trial" else ("workbuddy-" if trial else "synthetic-")
+        prefixes = TEXT_ALIAS_PREFIXES if self.execution_mode == "harness_local_trial" else ("workbuddy-" if trial else "synthetic-")
         if trial and len(self.allowed_owners) != 1:
             raise ValueError("Local trial requires exactly one owner")
         for value in (self.source_id, self.workspace_id, self.ledger_instance, self.node_id, self.executor_instance):
@@ -507,7 +553,10 @@ class HarnessMixin(HarnessEventsMixin):
                 _fail('harness_terminal_conflict', 409)
             if value is None:
                 _fail('invalid_harness_result', 422)
-            binding = json.loads(task['payload'])['request']['binding']
+            request = json.loads(task['payload'])['request']
+            binding = request['binding']
+            if result.get('client_tool_call') is not None and not allow_client_tools(request['client_request'], result['client_tool_call']):
+                _fail('harness_client_tool_mismatch', 409)
             if isinstance(value.result, PrePromptAbortResult):
                 # Receipt recovery follows the frozen binding even after route removal.
                 if not binding['model_alias'].startswith('workbuddy-'):

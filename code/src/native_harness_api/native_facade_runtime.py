@@ -22,6 +22,8 @@ class NativeFacadeConfig:
     wait_seconds: float = 10
     mode: str = "workbuddy_local_trial"
     ingress: str = "native"
+    workbuddy_chat: bool = False
+    workbuddy_client_tools: bool = False
 
     @classmethod
     def from_value(cls, value):
@@ -56,6 +58,10 @@ class NativeFacadeConfig:
             raise ValueError('Invalid admission or loopback port')
         if self.ingress not in {"native", "openai"}:
             raise ValueError("Unknown Facade ingress")
+        if type(self.workbuddy_chat) is not bool or (self.workbuddy_chat and self.ingress != "openai"):
+            raise ValueError("WorkBuddy chat compatibility requires ordinary OpenAI ingress")
+        if type(self.workbuddy_client_tools) is not bool or (self.workbuddy_client_tools and not self.workbuddy_chat):
+            raise ValueError('Client tools require WorkBuddy chat compatibility')
         maximum_wait = 7200 if self.ingress == "openai" else 30
         if type(self.wait_seconds) not in (int, float) or not 0 <= self.wait_seconds <= maximum_wait:
             raise ValueError('Invalid bounded wait')
@@ -78,7 +84,8 @@ class NativeFacadeConfig:
         service = Service(self.source, bridge, {b.model_alias:b for b in self.configured_bindings}, self.accepting_new, self.owner)
         if self.ingress == "openai":
             from .openai_provider import OpenAIProvider
-            return OpenAIProvider({facade: service}, wait_seconds=self.wait_seconds, mode=self.mode)
+            return OpenAIProvider({facade: service}, wait_seconds=self.wait_seconds, mode=self.mode,
+                                  workbuddy_chat=self.workbuddy_chat, workbuddy_client_tools=self.workbuddy_client_tools)
         return Facade({facade: service}, wait_seconds=self.wait_seconds, mode=self.mode)
 
     def runner(self, environ=None):

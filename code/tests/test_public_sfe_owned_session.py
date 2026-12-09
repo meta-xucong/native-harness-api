@@ -14,7 +14,7 @@ from native_harness_api.public_sfe_adapter import PENDING, project_workbuddy_nod
 from native_harness_api.public_sfe_owned_session import PublicSfeOwnedSession
 from native_harness_api.stage_timing import trace_task
 from native_harness_api.supervised_acp_transport import SupervisedACPTransport
-from native_harness_api.workbuddy_node_session import WorkBuddyNodeOwnedSession
+from native_harness_api.workbuddy_node_session import WorkBuddyNodeOwnedSession, WorkBuddyWarmupSession
 
 CHILD = Path(__file__).parent / 'fakes' / 'public_sfe_child.py'
 
@@ -41,7 +41,8 @@ def digest():
     return account_identity_digest({'id': 'synthetic-account', 'authMethodId': 'workbuddy-desktop'})
 
 class PublicSfeOwnedTests(unittest.TestCase):
-    def run_mode(self, mode='success', *, transport=None, timeout=15, cleanup_timeout=1, engine_class=PublicSfeOwnedSession, expected=None):
+    def run_mode(self, mode='success', *, transport=None, timeout=15, cleanup_timeout=1, engine_class=PublicSfeOwnedSession,
+                 expected=None, prompt='synthetic'):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root).resolve()
             env = {k: v for k, v in os.environ.items() if k.upper() in ('PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'COMSPEC')}
@@ -49,10 +50,33 @@ class PublicSfeOwnedTests(unittest.TestCase):
             transport = transport or SyntheticTransport()
             engine = engine_class(transport)
             result = engine.run([sys.executable, '-u', str(CHILD.resolve())], path, env,
-                workspace=str(path), model_id='synthetic-b', prompt='synthetic',
+                workspace=str(path), model_id='synthetic-b', prompt=prompt,
                 expected_account_digest=expected or digest(), timeout=timeout, cleanup_timeout=cleanup_timeout)
             if mode == 'orphan': self.assertTrue((path / 'synthetic-orphan.ready').exists(), result)
             return result, engine, transport
+
+    def test_workbuddy_warmup_binds_verified_account_before_creating_empty_session(self):
+        accounts = []
+
+        def read_account(protocol):
+            self.assertTrue(protocol.ready)
+            self.assertFalse(protocol.evidence()['session_new_intent_issued'])
+            accounts.append(protocol.verified_uid)
+
+        def make(transport):
+            return WorkBuddyWarmupSession(transport, on_ready=read_account, retain_verified_uid=True,
+                                         product_version='5.9.3')
+
+        result, _, transport = self.run_mode('node_timed_bootstrap', engine_class=make, prompt=None)
+        self.assertEqual(transport.starts, 1)
+        self.assertEqual(accounts, ['synthetic-account'])
+        self.assertTrue(result['cleanup_confirmed'])
+        self.assertTrue(result['session']['model_confirmed'])
+        self.assertTrue(result['session']['session_close_acknowledged'])
+        self.assertFalse(result['session']['prompt_intent_issued'])
+        unverified, _, _ = self.run_mode('node_timed_bootstrap', engine_class=make, prompt=None, expected='f' * 64)
+        self.assertEqual(accounts, ['synthetic-account'])
+        self.assertFalse(unverified['session']['session_new_intent_issued'])
 
     def test_success_native_eof_no_shim_ack(self):
         result, engine, transport = self.run_mode()

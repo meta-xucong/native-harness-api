@@ -122,7 +122,8 @@ def deny_permission(_request):
 
 class SessionReducer:
     """Single prompt attempt, ordered updates, correlation bound only by response."""
-    def __init__(self, session_id, *, deadline, max_events=256, max_bytes=262144, clock=time.monotonic, on_event=None):
+    def __init__(self, session_id, *, deadline, max_events=256, max_bytes=262144, clock=time.monotonic, on_event=None,
+                 client_tools=False):
         self.session_id=text(session_id)
         check(type(deadline) in (float,int) and math.isfinite(deadline))
         check(type(max_events) is int and 0<max_events<=65536)
@@ -134,6 +135,7 @@ class SessionReducer:
         self.failed_update_kind = None
         self._buffer=[];self._events=0;self._bytes=0;self._messages={};self._message_bytes={};self._terminal=False
         self._error_seen=False
+        self._client_tools=client_tools
         check(on_event is None or callable(on_event))
         self._on_event=on_event;self._emitted_events=0
         self._text_bytes=0
@@ -325,6 +327,12 @@ class SessionReducer:
                 error=meta.get('codebuddy.ai/error')
                 check(self._error_seen or type(error) is dict and type(error.get('code')) is str and type(error.get('message')) is str)
                 self.outcome='failed'
+            elif reason=='max_tokens' and not self._error_seen:
+                self.outcome='succeeded' if self._combined_text().strip() else 'failed'
+            elif reason=='end_turn' and self._client_tools and not self._error_seen:
+                # The adapter still requires actual text, or a captured MCP
+                # proposal and checked close/cleanup, before producing a result.
+                self.outcome='succeeded'
             elif reason in ('end_turn','refusal') and not self._error_seen and self._combined_text().strip():self.outcome='succeeded'
             else:self._fail('UNCONFIRMED_TERMINAL')
             if not self.fault:

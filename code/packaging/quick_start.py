@@ -197,16 +197,16 @@ def setup_codex(root):
 def write_connection(root, profile, target):
     from prepare_native_deployment import build_plan, write_plan
     spec = {'schema_version': 2, 'windows_data_dir': str(profile / 'control'), 'targets': [target],
-        'bridge_origin': input('Bridge HTTPS 地址：').strip(),
+        'bridge_origin': input('Native 节点 HTTPS 地址：').strip(),
         'ingress': 'openai',
-        'bridge_data_dir': input('服务器 Bridge 数据目录（如 /var/lib/native-bridge）：').strip()}
+        'bridge_data_dir': input('服务器 Native 账本目录（如 /var/lib/native-harness）：').strip()}
     output = root / 'connection'
     write_plan(output, build_plan(spec))
     path = output / 'windows-node.json'
     load_node(path)
     remember(root, path)
     print('配置已写入 connection，准入仍关闭；本次没有启动 Node 或发起模型请求。')
-    print('将 bridge.json / facade.json / openai-provider.json 交服务端配置；其余文件留本机。')
+    print('将 native-ledger.json / facade.json / openai-provider.json 交服务端配置；其余文件留本机。')
     print('按 OPENAI_PROVIDER.md 配置原生 Sub2API 普通上游后，再双击 Client.cmd。由你确认账号并发起最小请求。')
     return 0
 
@@ -250,7 +250,8 @@ def main(root, argv=None, *, harness='workbuddy'):
             path = root / 'connection' / 'windows-node.json'
             connection = root / 'connection'
             if (not all((connection / name).is_file() for name in
-                        ('windows-node.json', 'bridge.json', 'facade.json', 'deployment-identities.json'))
+                        ('windows-node.json', 'facade.json', 'deployment-identities.json'))
+                    or not any((connection / name).is_file() for name in ('native-ledger.json', 'bridge.json'))
                     or not any((connection / name).is_file() for name in
                                ('sub2api.native-harness.yaml', 'openai-provider.json'))):
                 raise SetupError('connection 是未完成的配置。请保留现场检查，不会重新生成部署身份。')

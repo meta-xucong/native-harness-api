@@ -1,4 +1,4 @@
-"""Real Bridge/Provider sockets and durable FakeHarness, never vendor execution."""
+"""Native Ledger/Provider sockets and durable FakeHarness, never vendor execution."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
@@ -8,23 +8,23 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from render_bridge.api import create_app
-from render_bridge.domain import BridgeStore, SourceScope
-from render_bridge.harness import HarnessConfig, HarnessBinding
-from render_bridge.node_api import NodeScope
 from native_harness_api.adapters import FakeHarness
 from native_harness_api.bridge_client import BridgeClient, NodeClient
 from native_harness_api.contracts import Binding
 from native_harness_api.facade import Service
+from native_harness_api.ledger_contract import HarnessConfig, HarnessBinding
+from native_harness_api.ledger_http import LedgerHTTP
+from native_harness_api.ledger_store import NativeLedger
 from native_harness_api.node import Journal, NodePolicy, Runner
 from native_harness_api.openai_provider import OpenAIProvider
 from native_harness_api.runtime import node_tick
-from test_real_bridge import bridge_server, facade_server
+from test_native_ledger_http import http_server
 
 
-class OpenAIProviderBridgeTests(unittest.TestCase):
+class OpenAIProviderLedgerTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
@@ -34,16 +34,14 @@ class OpenAIProviderBridgeTests(unittest.TestCase):
         cfg = HarnessConfig(source_id='fixture-source', workspace_id='fixture-workspace',
             ledger_instance='fixture-ledger', node_id='fixture-node', executor_instance='fixture-executor',
             allowed_owners=(owner,), bindings=(HarnessBinding(**self.binding.wire()),), accepting_new=True)
-        self.store = BridgeStore(root/'bridge.sqlite', root/'artifacts', dispatch_mode='node_pull', harness=cfg)
-        app = create_app(store=self.store,
-            source_tokens={'fixture-bridge-source-token': SourceScope('fixture-source', 'fixture-workspace')},
-            node_tokens={'fixture-bridge-node-token': NodeScope('fixture-source','fixture-workspace','fixture-node','fixture-executor')})
-        url = self.stack.enter_context(bridge_server(app))
+        self.store = NativeLedger.initialize(root / 'ledger.sqlite', cfg)
+        app = LedgerHTTP(self.store, 'fixture-bridge-source-token', 'fixture-bridge-node-token')
+        url = self.stack.enter_context(http_server(app))
         self.bridge = BridgeClient(url, 'fixture-bridge-source-token', 'fixture-ledger')
         self.service = Service('fixture-source', self.bridge, {self.binding.model_alias: self.binding}, True, owner)
         self.token = 'fixture-native-provider-token'
         self.provider = OpenAIProvider({self.token:self.service}, mode='p1b_integration', wait_seconds=3, poll_seconds=.01)
-        self.url = self.stack.enter_context(facade_server(self.provider))
+        self.url = self.stack.enter_context(http_server(self.provider))
         self.fake = FakeHarness(root/'fake-native')
         self.runner = Runner(NodeClient(url, 'fixture-bridge-node-token'), Journal(root/'journal'), self.fake,
             policy=NodePolicy('fixture-source','fixture-ledger',frozenset({owner}),(self.binding,)))
@@ -138,7 +136,7 @@ class OpenAIProviderBridgeTests(unittest.TestCase):
         with self.pumping():
             first = self.read('stable')
         self.provider.services[self.token] = replace(self.service, bindings={}, accepting_new=False)
-        self.store.accepting_new_tasks = False
+        self.store.harness = replace(self.store.harness, accepting_new=False)
         self.assertEqual(self.read('stable'), first)
         self.assertEqual(self.fake.start_count, 1)
         status, body = self.read('different')
@@ -167,13 +165,26 @@ class OpenAIProviderBridgeTests(unittest.TestCase):
         self.assertEqual(self.fake.start_count,1)
 
     def test_disconnect_only_stops_observation_then_same_key_reads_original(self):
-        conn, response = self.send('disconnect', stream=True)
-        self.assertEqual(response.status,200)
-        self.assertIn(b'"role":"assistant"', response.readline())
-        response.close()
-        conn.close()
-        self.assertEqual(self.fake.start_count,0)
-        self.assertEqual(node_tick(self.runner)['outcome'],'succeeded')
+        original_stream = self.provider._stream
+        observation_closed = threading.Event()
+
+        def observed_stream(*args):
+            try:
+                yield from original_stream(*args)
+            finally:
+                observation_closed.set()
+
+        with patch.object(self.provider, '_stream', observed_stream):
+            conn, response = self.send('disconnect', stream=True)
+            try:
+                self.assertEqual(response.status, 200)
+                self.assertIn(b'"role":"assistant"', response.readline())
+            finally:
+                response.close()
+                conn.close()
+            self.assertEqual(self.fake.start_count, 0)
+            self.assertEqual(node_tick(self.runner)['outcome'], 'succeeded')
+            self.assertTrue(observation_closed.wait(5))
         self.assertEqual(self.read('disconnect')[0],200)
         self.assertEqual(node_tick(self.runner),{'outcome':'idle'})
         self.assertEqual(self.fake.start_count,1)

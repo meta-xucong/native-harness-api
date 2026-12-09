@@ -67,7 +67,7 @@ class SessionCoordinator:
     native readiness/authorization, and retain process ownership independently.
     """
     def __init__(self, *, deadline, clock=time.monotonic, on_event=None,
-                 reducer_max_events=256, reducer_max_bytes=262144):
+                 reducer_max_events=256, reducer_max_bytes=262144, client_tools=False):
         check(type(deadline) in (int, float) and math.isfinite(deadline))
         check(callable(clock))
         check(on_event is None or callable(on_event))
@@ -75,6 +75,7 @@ class SessionCoordinator:
         check(type(reducer_max_bytes) is int and 0 < reducer_max_bytes <= 64*1024*1024)
         self._reducer_max_events, self._reducer_max_bytes = reducer_max_events, reducer_max_bytes
         self._on_event = on_event
+        self._client_tools = client_tools
         self.deadline, self.clock = deadline, clock
         self.phase = 'new'
         self.session_id = None
@@ -127,14 +128,14 @@ class SessionCoordinator:
         self._pending[number] = method
         return {'id': number, 'method': method, 'params': snapshot(params)[0]}
 
-    def new_session(self, cwd):
+    def new_session(self, cwd, mcp_servers=()):
         try:
             check(self.tick() and self.phase == 'new')
             # Absolute-path/empty-workspace validation belongs to the eventual OS
             # owner. Here the protocol string is bounded and not normalized.
             cwd = text(cwd, 4096)
             self.phase = 'creating'
-            return self._request('session/new', {'cwd': cwd, 'mcpServers': []})
+            return self._request('session/new', {'cwd': cwd, 'mcpServers': list(mcp_servers)})
         except ContractError:
             self._fail('INVALID_NEW_INTENT')
             raise
@@ -160,6 +161,7 @@ class SessionCoordinator:
             # arrive before the insertion-acknowledgement RPC response.
             self.reducer = SessionReducer(self.session_id, deadline=self.deadline,
                                           max_events=self._reducer_max_events, max_bytes=self._reducer_max_bytes,
+                                          client_tools=self._client_tools,
                                           # Use the validated sample for this
                                           # serialized entry; do not call an
                                           # arbitrary clock twice mid-dispatch.

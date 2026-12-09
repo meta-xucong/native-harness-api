@@ -13,8 +13,9 @@ from .stage_timing import begin_stage, end_stage, timed_stage, trace_enabled
 from .supervised_acp_transport import SupervisedACPTransport, TransportError
 from .windows_job import WindowsJobError
 from .workbuddy_node_assets import PIPE_ADAPTER_ID
-from .workbuddy_node_session import WorkBuddyNodeOwnedSession, WorkBuddyRecoverySession, WorkBuddyWarmupSession
+from .workbuddy_node_session import WorkBuddyNodeOwnedSession, WorkBuddyWarmupSession
 from .workbuddy_sandbox_center import WorkBuddySandboxCenter
+from .workbuddy_chat import effective_output_limit, workbuddy_output_environment
 
 
 def project_resident_result(value, model):
@@ -28,7 +29,7 @@ class ResidentWorkBuddy:
     STARTUP_SETTLE_SECONDS = 35
     STARTUP_QUIET_SECONDS = 2
 
-    def __init__(self, target, cleanup_timeout, *, borrow_center=False):
+    def __init__(self, target, cleanup_timeout, *, borrow_center=False, warm_output_tokens=None):
         self.target = target
         self.cleanup_timeout = cleanup_timeout
         self.borrow_center = borrow_center
@@ -38,6 +39,7 @@ class ResidentWorkBuddy:
         self.readers = []
         self.marked = self.ready = self.blocked = self.rotate = False
         self.relay_uncertain = False
+        self.max_output_tokens = effective_output_limit(warm_output_tokens)
 
     def _verify_assets(self):
         _tools()
@@ -68,7 +70,8 @@ class ResidentWorkBuddy:
             if not self.close():
                 raise RuntimeError('RESIDENT_WORKBUDDY_CLEANUP_UNCONFIRMED')
         try:
-            self._start()
+            with timed_stage('workbuddy.resident_start'):
+                self._start()
         except BaseException:
             self.close()
             raise
@@ -78,7 +81,8 @@ class ResidentWorkBuddy:
         _, _, open_profile = _tools()
         assets, command = self._verify_assets()
         executable, relay, launcher, *args = command
-        self.profile = open_profile(Path(recipe['profile_path']))
+        with timed_stage('workbuddy.resident_profile'):
+            self.profile = open_profile(Path(recipe['profile_path']))
         if (self.profile.state != 'authenticated_confirmed' or self.profile.root.name != recipe['profile_id']
                 or self.profile.expected_account_digest != recipe['account_fingerprint']):
             raise ValueError('Resident WorkBuddy profile binding mismatch')
@@ -89,43 +93,34 @@ class ResidentWorkBuddy:
         self.token_file = workspace / 'listener.token'
         with self.token_file.open('x', encoding='ascii') as stream:
             stream.write(token_hex(32))
-        env = self.profile.begin_node_execution(assets['host_node'], before_mark=self._mark)
+        with timed_stage('workbuddy.resident_profile_mark'):
+            env = self.profile.begin_node_execution(assets['host_node'], before_mark=self._mark)
         if self.borrow_center:
             self.center = WorkBuddySandboxCenter()
-            address = self.center.start([executable, relay, '--sandbox-center', launcher], workspace, env)
+            with timed_stage('workbuddy.sandbox_center_start'):
+                address = self.center.start([executable, relay, '--sandbox-center', launcher], workspace, env)
             env = {**env, 'SANDBOX_CENTER_IPC_ADDRESS': address}
+        env = workbuddy_output_environment(env, self.max_output_tokens)
         self.relay_env = {**env, 'NATIVE_HARNESS_RESIDENT_PIPE': name,
                           'NATIVE_HARNESS_RESIDENT_TOKEN_FILE': str(self.token_file)}
         self.relay_command = [executable, relay, '--connect-resident', launcher]
         self.product_version = assets['product_version']
         self.host = SupervisedACPTransport()
-        self.host.start([executable, relay, '--serve', launcher, *args,
-                         '--listen', 'ws+unix:////./pipe/' + name + ':/rpc',
-                         '--ws-auth', 'capability-token', '--ws-token-file', str(self.token_file)], workspace, env)
+        with timed_stage('workbuddy.resident_listener_spawn'):
+            self.host.start([executable, relay, '--serve', launcher, *args,
+                             '--listen', 'ws+unix:////./pipe/' + name + ':/rpc',
+                             '--ws-auth', 'capability-token', '--ws-token-file', str(self.token_file)], workspace, env)
         for stream in (self.host.stdout, self.host.stderr):
             thread = Thread(target=self._drain, args=(stream,), daemon=True)
             thread.start()
             self.readers.append(thread)
 
-        probe = WorkBuddyRecoverySession(SupervisedACPTransport(), capture_account=False,
-                                        retain_verified_uid=self.borrow_center,
-                                        product_version=self.product_version)
-        self._check_startup_session(probe, workspace)
-        if self.center is not None:
-            try:
-                with timed_stage('workbuddy.sandbox_center_prepare'):
-                    self.center.bind(probe.protocol.verified_uid)
-            finally:
-                probe.protocol.verified_uid = None
-        processes, _ = self.host.census()
-        self.baseline = frozenset(identity for identity in processes if identity[0] == self.host.pid)
-        if len(self.baseline) != 1:
-            raise RuntimeError('RESIDENT_WORKBUDDY_NOT_READY')
-
-        warmup = WorkBuddyWarmupSession(SupervisedACPTransport(), product_version=self.product_version)
+        warmup = WorkBuddyWarmupSession(SupervisedACPTransport(), on_ready=self._bind_startup,
+                                      retain_verified_uid=self.borrow_center, product_version=self.product_version)
         empty = workspace / 'warmup'
         empty.mkdir()
-        self._check_startup_session(warmup, empty, model_id=self.target.binding.native_model)
+        with timed_stage('workbuddy.resident_warmup'):
+            self._check_startup_session(warmup, empty, model_id=self.target.binding.native_model)
         if not self._session_stopped('startup', timeout=self.STARTUP_SETTLE_SECONDS,
                                      quiet=self.STARTUP_QUIET_SECONDS) or self.rotate:
             raise RuntimeError('RESIDENT_WORKBUDDY_STARTUP_JOB_UNCONFIRMED')
@@ -133,12 +128,24 @@ class ResidentWorkBuddy:
             raise RuntimeError('WORKBUDDY_SANDBOX_CENTER_SCOPE_UNCONFIRMED')
         self.ready = True
 
+    def _bind_startup(self, protocol):
+        if self.center is not None:
+            try:
+                with timed_stage('workbuddy.sandbox_center_prepare'):
+                    self.center.bind(protocol.verified_uid)
+            finally:
+                protocol.verified_uid = None
+        processes, _ = self.host.census()
+        self.baseline = frozenset(identity for identity in processes if identity[0] == self.host.pid)
+        if len(self.baseline) != 1:
+            raise RuntimeError('RESIDENT_WORKBUDDY_NOT_READY')
+
     def _retain_unclosed_relay(self, probe):
         if probe.transport.observe().get('cleanup_complete') is not True:
             self.relay_uncertain = True
             _QUARANTINED_ENGINES.append(probe)
 
-    def _check_startup_session(self, probe, workspace, *, model_id=None):
+    def _check_startup_session(self, probe, workspace, *, model_id):
         try:
             result = probe.run(self.relay_command, workspace, self.relay_env, workspace=str(workspace),
                                model_id=model_id, prompt=None, expected_account_digest=self.profile.expected_account_digest,
@@ -149,8 +156,7 @@ class ResidentWorkBuddy:
         if (self.relay_uncertain or result['fault'] is not None or session['protocol_ready'] is not True
                 or session['account_verified'] is not True or not _owned_cleanup_confirmed(result)
                 or session['prompt_intent_issued'] is not False
-                or model_id is not None and (session['model_confirmed'] is not True
-                                             or session['session_close_acknowledged'] is not True)):
+                or session['model_confirmed'] is not True or session['session_close_acknowledged'] is not True):
             raise RuntimeError('RESIDENT_WORKBUDDY_NOT_READY')
 
     def _session_stopped(self, phase, *, timeout=None, quiet=0):
@@ -200,9 +206,15 @@ class ResidentWorkBuddy:
                       baseline_count=len(self.baseline))
 
     @contextmanager
-    def prepare_task(self):
+    def prepare_task(self, *, max_output_tokens=None):
         """Prepare an independent workspace before claiming the offer."""
         with timed_stage('workbuddy.task_preflight'):
+            limit = effective_output_limit(max_output_tokens)
+            if limit != self.max_output_tokens:
+                with timed_stage('workbuddy.output_limit_rotate'):
+                    if not self.close():
+                        raise RuntimeError('RESIDENT_WORKBUDDY_CLEANUP_UNCONFIRMED')
+                    self.max_output_tokens = limit
             self.prepare()
             with timed_stage('workbuddy.profile_workspace'):
                 workspaces = self.profile.execution_workspace()
@@ -218,10 +230,13 @@ class ResidentWorkBuddy:
         finally:
             self.task_workspace = None
 
-    def invoke(self, *, execution_timeout, model_id, messages, on_event=None, cancellation=None):
+    def invoke(self, *, execution_timeout, model_id, messages, on_event=None, cancellation=None, max_output_tokens=None,
+               mcp_handoff=None):
         workspace, self.task_workspace = self.task_workspace, None
         if not self.ready or workspace is None or len(messages) != 1 or messages[0]['role'] != 'user':
             raise ValueError('One bound user prompt and a ready listener are required')
+        if effective_output_limit(max_output_tokens) != self.max_output_tokens:
+            return {'stopped_before_relay': self.close()}
         try:
             idle = (self.host.census()[0] == self.baseline
                     and (self.center is None or self.center.healthy()))
@@ -244,7 +259,8 @@ class ResidentWorkBuddy:
                                 workspace=str(workspace), model_id=model_id, prompt=messages[0]['content'],
                                 expected_account_digest=self.profile.expected_account_digest,
                                 timeout=execution_timeout, cleanup_timeout=self.cleanup_timeout,
-                                cancellation=cancellation, on_event=on_event)
+                                cancellation=cancellation, on_event=on_event,
+                                **({} if mcp_handoff is None else {'mcp_handoff': mcp_handoff}))
             if self.center is not None and self.center.exited.is_set():
                 retirement = 'sandbox_center_lost'
                 result['fault'] = 'RESIDENT_WORKBUDDY_SANDBOX_CENTER_LOST'

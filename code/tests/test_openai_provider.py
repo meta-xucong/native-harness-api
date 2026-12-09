@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from native_harness_api.contracts import MAX_RESULT_BYTES, Binding
 from native_harness_api.errors import ChannelError
 from native_harness_api.facade import Service
-from native_harness_api.openai_provider import OpenAIProvider
+from native_harness_api.openai_provider import OpenAIProvider, normalize_provider_request
 from tests.fakes.server import running
 from tests.test_contracts import request, task_result
 
@@ -159,13 +159,114 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual((task["identity"]["tenant"],task["identity"]["principal"]),self.service.owner)
         self.assertEqual(task["identity"]["source"],"source");self.assertNotIn("user",task["request"]["client_request"])
     def test_semantic_validation_before_bridge_io(self):
-        for patch in ({"tools":[]},{"temperature":1},{"stream":1},{"n":True},
+        for patch in ({"temperature":1},{"stream":1},{"n":True},
                       {"stream":True,"stream_options":{"include_usage":1}},
-                      {"stream":True,"stream_options":{"unknown":True}},
-                      {"messages":[{"role":"system","content":"hello"}]},
-                      {"messages":[{"role":"user","content":"a"},{"role":"user","content":"b"}]}):
+                      {"stream":True,"stream_options":{"unknown":True}}):
             with self.subTest(patch=patch),self.assertRaises(ChannelError): self.call(dict(request(),**patch))
         self.assertEqual(self.bridge.lookups,0)
+
+    def test_output_token_limits_are_checked_before_bridge_io(self):
+        for field in ("max_tokens", "max_completion_tokens"):
+            for value in (0, -1, True, 32.0, "32", [], {}):
+                with self.subTest(field=field, value=value):
+                    error = self.error("INVALID_OUTPUT_TOKEN_LIMIT", lambda: self.call(dict(request(), **{field: value})))
+                    self.assertEqual((error.status, error.body()["error"]["param"]), (400, field))
+            with self.subTest(field=field):
+                error = self.error("OUTPUT_TOKEN_LIMIT_UNSUPPORTED",
+                                   lambda: self.call(dict(request(), **{field: 32})))
+                self.assertEqual((error.status, error.body()["error"]["param"]), (400, field))
+        for legacy, current, code, param in (
+            (32, 16, "CONFLICTING_OUTPUT_TOKEN_LIMITS", "max_completion_tokens"),
+            (32, 32, "OUTPUT_TOKEN_LIMIT_UNSUPPORTED", "max_completion_tokens"),
+            (32, None, "OUTPUT_TOKEN_LIMIT_UNSUPPORTED", "max_tokens"),
+            (None, 32, "OUTPUT_TOKEN_LIMIT_UNSUPPORTED", "max_completion_tokens"),
+        ):
+            with self.subTest(legacy=legacy, current=current):
+                error = self.error(code, lambda: self.call(dict(request(), max_tokens=legacy,
+                                                               max_completion_tokens=current)))
+                self.assertEqual((error.status, error.param), (400, param))
+        self.assertEqual((self.bridge.lookups, self.bridge.submissions), (0, 0))
+
+    def test_null_output_token_limits_replay_like_omitted_fields(self):
+        _, result, _ = self.call()
+        uncapped = dict(request(), max_tokens=None, max_completion_tokens=None)
+        self.assertEqual(self.call(uncapped)[1], result)
+        wire = self.stream(dict(uncapped, stream=True, stream_options={"include_usage": True}))
+        self.assertIn(result["id"], wire)
+        self.assertIn("data: [DONE]", wire)
+        self.assertEqual(self.bridge.submissions, 1)
+
+    def test_native_workbuddy_budget_is_frozen_across_observation_modes(self):
+        payload = dict(request(), model='workbuddy-test')
+        first, stream = normalize_provider_request(dict(payload, max_completion_tokens=8, stream=True), workbuddy_chat=True)
+        replay, _ = normalize_provider_request(dict(payload, max_tokens=8, store=False), workbuddy_chat=True)
+        changed, _ = normalize_provider_request(dict(payload, max_tokens=4), workbuddy_chat=True)
+        self.assertTrue(stream)
+        self.assertEqual(first, replay)
+        self.assertEqual(first['workbuddy_max_output_tokens'], 8)
+        self.assertNotEqual(first, changed)
+        for field, value, code in (
+            ('store', True, 'UNSUPPORTED_PARAMETER'),
+            ('workbuddy_max_output_tokens', 8, 'UNSUPPORTED_PARAMETER'),
+            ('tools', [{'type': 'function'}], 'CLIENT_TOOLS_UNSUPPORTED'),
+        ):
+            with self.subTest(field=field), self.assertRaises(ChannelError) as error:
+                normalize_provider_request(dict(payload, **{field: value}), workbuddy_chat=True)
+            self.assertEqual(error.exception.code, code)
+
+    def test_single_text_part_and_empty_tools_preserve_execution_identity(self):
+        text = "测试\n  literal whitespace  "
+        user = {"role": "user", "content": text}
+        wrapped = dict(request(), messages=[dict(user, content=[{"type": "text", "text": text}])], tools=[])
+        _, result, _ = self.call(wrapped)
+        submitted = next(iter(self.bridge.records.values()))
+        self.assertEqual(submitted["request"]["client_request"]["messages"], [user])
+        self.assertEqual(self.call(dict(request(), messages=[user]))[1], result)
+        wire = self.stream(dict(wrapped, stream=True))
+        self.assertIn(result["id"], wire)
+        self.assertIn("data: [DONE]", wire)
+        self.assertEqual(self.bridge.submissions, 1)
+
+    def test_content_with_extra_semantics_is_rejected_before_lookup(self):
+        text = {"type": "text", "text": "fixture"}
+        for parts in ([], [text, text], [text, {"type": "image_url", "image_url": {"url": "fixture"}}],
+                      [{"type": "input_audio", "input_audio": {}}],
+                      [dict(text, prompt_cache_breakpoint={"mode": "explicit"})]):
+            with self.subTest(parts=parts):
+                body = dict(request(), messages=[{"role": "user", "content": parts}])
+                self.error("INVALID_CONTENT", lambda: self.call(body))
+        self.assertEqual((self.bridge.lookups, self.bridge.submissions), (0, 0))
+
+    def test_chat_roles_history_and_client_tools_have_specific_errors(self):
+        user = {"role": "user", "content": "fixture request"}
+        cases = [
+            ({"messages": [{"role": "system", "content": "fixture instruction"}, user]},
+             "SYSTEM_MESSAGES_UNSUPPORTED", "messages"),
+            ({"messages": [{"role": "developer", "content": "fixture instruction"}, user]},
+             "SYSTEM_MESSAGES_UNSUPPORTED", "messages"),
+            ({"messages": [user, {"role": "assistant", "content": "fixture response"}, user]},
+             "SINGLE_USER_MESSAGE_REQUIRED", "messages"),
+            ({"messages": [user, user]}, "SINGLE_USER_MESSAGE_REQUIRED", "messages"),
+            ({"messages": [{"role": "assistant", "tool_calls": []}, user]},
+             "CLIENT_TOOLS_UNSUPPORTED", "messages"),
+            ({"messages": [{"role": "tool", "tool_call_id": "fixture", "content": "fixture result"}, user]},
+             "CLIENT_TOOLS_UNSUPPORTED", "messages"),
+            ({"messages": [{"role": "function", "content": "fixture result"}, user]},
+             "CLIENT_TOOLS_UNSUPPORTED", "messages"),
+            ({"messages": [{"role": "assistant", "function_call": {}}, user]},
+             "CLIENT_TOOLS_UNSUPPORTED", "messages"),
+        ]
+        tool = {"type": "function", "function": {"name": "fixture", "parameters": {"type": "object"}}}
+        cases.extend(({field: value}, "CLIENT_TOOLS_UNSUPPORTED", field)
+                     for field, value in (("tools", [tool]), ("tools", {}), ("tools", None),
+                                          ("tool_choice", "none"), ("parallel_tool_calls", False),
+                                          ("functions", []), ("function_call", "auto")))
+        cases.append(({"tools": [], "tool_choice": "none"}, "CLIENT_TOOLS_UNSUPPORTED", "tool_choice"))
+        for patch, code, param in cases:
+            with self.subTest(patch=patch):
+                error = self.error(code, lambda: self.call(dict(request(), **patch)))
+                self.assertEqual((error.status, error.param), (400, param))
+        self.assertEqual((self.bridge.lookups, self.bridge.submissions), (0, 0))
     def test_unknown_model_and_routes_do_not_submit(self):
         self.error("MODEL_NOT_AVAILABLE",lambda:self.call(dict(request(),model="synthetic-missing")))
         for path in ("/v1/responses","/v1/native-harness/events"):
@@ -325,12 +426,35 @@ class ProviderTests(unittest.TestCase):
             address=urlsplit(url)
             for stream in (False,True):
                 conn=http.client.HTTPConnection(address.hostname,address.port,timeout=2)
-                conn.request("POST","/v1/chat/completions",json.dumps(dict(request(),stream=stream)),{"Authorization":"Bearer "+TOKEN,"Content-Type":"application/json"})
+                body = dict(request(), stream=stream)
+                if stream:
+                    user = body["messages"][0]
+                    user["content"] = [{"type": "text", "text": user["content"]}]
+                    body["tools"] = []
+                conn.request("POST","/v1/chat/completions",json.dumps(body),{"Authorization":"Bearer "+TOKEN,"Content-Type":"application/json"})
                 response=conn.getresponse();wire=response.read();self.assertEqual(response.status,200)
                 if stream:
                     self.assertEqual(response.getheader("Content-Type"),"text/event-stream");self.assertIsNone(response.getheader("Content-Length"));self.assertIn(b"data: [DONE]",wire)
                 else:self.assertEqual(json.loads(wire)["object"],"chat.completion")
                 conn.close()
+
+    def test_http_output_limit_error_is_json_even_for_streaming(self):
+        with running(self.provider) as url:
+            address = urlsplit(url)
+            conn = http.client.HTTPConnection(address.hostname, address.port, timeout=2)
+            try:
+                for field in ("max_tokens", "max_completion_tokens"):
+                    with self.subTest(field=field):
+                        payload = dict(request(), stream=True, **{field: 32})
+                        conn.request("POST", "/v1/chat/completions", json.dumps(payload),
+                                     {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})
+                        response = conn.getresponse()
+                        error = json.loads(response.read())["error"]
+                        self.assertEqual((response.status, error["code"], error["param"]),
+                                         (400, "OUTPUT_TOKEN_LIMIT_UNSUPPORTED", field))
+            finally:
+                conn.close()
+        self.assertEqual((self.bridge.lookups, self.bridge.submissions), (0, 0))
     def test_real_http_disconnect_does_not_resubmit(self):
         self.bridge.ready=False;self.provider.wait_seconds=1
         with running(self.provider) as url:

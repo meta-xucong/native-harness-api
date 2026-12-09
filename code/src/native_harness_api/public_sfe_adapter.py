@@ -15,6 +15,10 @@ from .native_live_events import LiveEventPump
 from .contracts import Binding, MAX_RESULT_BYTES, canonical, digest, identifier, normalize_request, pre_prompt_abort_result
 from .public_sfe_session import safe_failed_frame
 from .stage_timing import timed_stage
+from .workbuddy_chat import OUTPUT_LIMIT_FIELD
+from .workbuddy_mcp_handoff import MCPHandoff
+from .workbuddy_tool_contract import TOOLS_FIELD, TOOL_ERRORS, valid_call
+from .workbuddy_token_usage import METERED_MODELS, measured_usage
 
 PENDING = {'outcome': 'pending', 'liveness': 'unknown', 'code': 'EXECUTION_UNCERTAIN'}
 
@@ -36,7 +40,12 @@ def project_workbuddy_node_result(value, model):
             opened = session.get('session_new_intent_issued')
             if type(opened) is bool and session.get('session_close_acknowledged') is opened:
                 return pre_prompt_abort_result(opened)
-    return project_result(value, model)
+    result = project_result(value, model)
+    if result['outcome'] == 'succeeded' and model in METERED_MODELS:
+        usage = value['session'].get('usage')
+        if measured_usage(usage):
+            result['usage'] = usage
+    return result
 
 
 def project_result(value, model):
@@ -53,12 +62,20 @@ def project_result(value, model):
             turn.get('insert_acknowledged') is not True or turn.get('terminal_observed') is not True):
         return dict(PENDING)
     outcome = turn.get('outcome')
-    reasons = {'succeeded': ('end_turn', 'refusal'), 'failed': ('_codebuddy.ai/error',), 'cancelled': ('cancelled',)}
+    reasons = {'succeeded': ('end_turn', 'refusal', 'max_tokens'),
+               'failed': ('_codebuddy.ai/error', 'max_tokens'), 'cancelled': ('cancelled',)}
     if (type(outcome) is not str or outcome not in reasons or turn.get('terminal_reason') not in reasons[outcome]
             or value.get('outcome') != outcome or session.get('outcome') != outcome):
         return dict(PENDING)
     if not _owned_cleanup_confirmed(value):
         return dict(PENDING)
+    proposal, tool_error = value.get('client_tool_call'), value.get('client_tool_error')
+    if proposal is not None or tool_error is not None:
+        if (session.get('session_close_acknowledged') is not True or session.get('prompt_intent_issued') is not True
+                or (proposal is not None and (outcome != 'succeeded' or turn['terminal_reason'] != 'end_turn'
+                                              or not valid_call(proposal)))
+                or (tool_error is not None and tool_error not in TOOL_ERRORS)):
+            return dict(PENDING)
     content = turn.get('text')
     if type(content) is not str:
         return dict(PENDING)
@@ -67,13 +84,20 @@ def project_result(value, model):
             return dict(PENDING)
     except UnicodeError:
         return dict(PENDING)
-    if outcome == 'succeeded' and not content.strip():
+    if outcome == 'succeeded' and not content.strip() and proposal is None and tool_error is None:
         return dict(PENDING)
     result = {'outcome': outcome, 'liveness': 'stopped_confirmed',
               'output_blocks': [{'type': 'refusal' if turn['terminal_reason'] == 'refusal' else 'text', 'text': content}] if outcome == 'succeeded' else [],
               'native_completion': {'confirmed': True},
               'model_evidence': {'selected': model, 'reported': model}, 'usage': {'state': 'unknown'}}
-    if outcome == 'failed': result['code'] = 'NATIVE_FAILED'
+    if turn['terminal_reason'] == 'max_tokens' and outcome == 'succeeded':
+        result['native_completion']['stop_reason'] = 'max_tokens'
+    if outcome == 'failed':
+        result['code'] = 'NATIVE_EMPTY_RESULT' if turn['terminal_reason'] == 'max_tokens' else 'NATIVE_FAILED'
+    if tool_error is not None:
+        result.update(outcome='failed', output_blocks=[], code=tool_error)
+    elif proposal is not None:
+        result.update(output_blocks=[], client_tool_call=proposal)
     return result
 
 
@@ -164,7 +188,28 @@ class DurableNativeAdapter:
                 self._retained_event_pumps.append(pump)
             model = task['request']['binding']['native_model']
             options = {} if pump is None else {'on_event': pump.enqueue, 'cancellation': pump.failed}
-            evidence = invoke(model_id=model, messages=request['messages'], **options)
+            if OUTPUT_LIMIT_FIELD in request:
+                options['max_output_tokens'] = request[OUTPUT_LIMIT_FIELD]
+            tool_contract = request.get(TOOLS_FIELD)
+            if tool_contract is None:
+                evidence = invoke(model_id=model, messages=request['messages'], **options)
+            else:
+                with MCPHandoff(request, tool_contract).serve() as handoff:
+                    evidence = invoke(model_id=model, messages=request['messages'], mcp_handoff=handoff, **options)
+                    proposal, conflict, listed = handoff.seal()
+                if type(evidence) is dict:
+                    turn = (evidence.get('session') or {}).get('turn') or {}
+                    if (evidence.get('session') or {}).get('client_tool_permission_denied') is True:
+                        evidence['client_tool_error'] = 'CLIENT_TOOL_PERMISSION_DENIED'
+                    elif turn.get('terminal_reason') == 'end_turn':
+                        if conflict:
+                            evidence['client_tool_error'] = 'CLIENT_TOOL_HANDOFF_CONFLICT'
+                        elif proposal is not None:
+                            evidence['client_tool_call'] = proposal
+                        elif handoff.required or not listed or not turn.get('text', '').strip():
+                            evidence['client_tool_error'] = 'CLIENT_TOOL_HANDOFF_MISSING'
+                    elif turn.get('terminal_reason') == 'max_tokens' and (proposal is not None or handoff.required):
+                        evidence['client_tool_error'] = 'CLIENT_TOOL_HANDOFF_INCOMPLETE'
             session = evidence.get('session') if type(evidence) is dict else None
             if type(session) is dict:
                 diagnostic = safe_failed_frame(session.get('first_failed_frame'))
