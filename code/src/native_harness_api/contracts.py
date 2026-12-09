@@ -8,13 +8,13 @@ from .errors import ChannelError
 from .workbuddy_chat import MAX_REQUESTED_OUTPUT, OUTPUT_LIMIT_FIELD
 from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, TOOL_ERRORS, TOOL_REQUEST_FIELDS,
                                     allow_client_tools, client_call_id, valid_parent, valid_tool_request)
-from .workbuddy_token_usage import METERED_MODELS, measured_usage, openai_usage
+from .workbuddy_token_usage import MAX_USAGE_WIRE_BYTES, METERED_MODELS, measured_usage, openai_usage
 
 CONTRACT = "harness.invoke.v1"
 TASK_WAIT_MS = 2000
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_RESULT_BYTES = 256 * 1024  # Aggregate decoded UTF-8 text/refusal bytes.
-MAX_RESULT_WIRE_BYTES = 6 * MAX_RESULT_BYTES + 4096  # JSON escapes + bounded envelope.
+MAX_RESULT_WIRE_BYTES = 6 * MAX_RESULT_BYTES + 4096 + MAX_USAGE_WIRE_BYTES
 ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
 
@@ -249,7 +249,7 @@ def completion(task):
             if (binding['native_model'] not in METERED_MODELS or result.get('liveness') != 'stopped_confirmed'
                     or result.get('model_evidence') != {'selected': binding['native_model'],
                                                         'reported': binding['native_model']}
-                    or not measured_usage(usage)):
+                    or not measured_usage(usage, model=binding['native_model'])):
                 raise ChannelError("NATIVE_INVALID_RESULT", accepted=True)
             response['usage'] = openai_usage(usage)
         if len(canonical(response).encode()) > MAX_RESULT_WIRE_BYTES:

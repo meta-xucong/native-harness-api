@@ -9,17 +9,17 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError, model_validator
 
+from .contracts import MAX_RESULT_WIRE_BYTES
 from .errors import ChannelError
 from .text_adapters import TEXT_ALIAS_PREFIXES
 from .workbuddy_chat import MAX_REQUESTED_OUTPUT
 from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, allow_client_tools, valid_call,
                                     valid_parent, valid_tool_request)
-from .workbuddy_token_usage import METERED_MODELS, measured_usage
+from .workbuddy_token_usage import MAX_USAGE_REQUESTS, METERED_MODELS, measured_usage
 
 CONTRACT = 'harness.invoke.v1'
 MAX_REQUEST_BYTES = 65536
 MAX_RESULT_BYTES = 262144  # Aggregate decoded UTF-8 output text, not JSON framing.
-MAX_RESULT_WIRE_BYTES = 6 * MAX_RESULT_BYTES + 4096
 ID = Annotated[StrictStr, Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$')]
 DIGEST = Annotated[StrictStr, Field(pattern=r'^[0-9a-f]{64}$')]
 
@@ -183,12 +183,22 @@ class UnknownUsage(Strict):
     state: Literal['unknown']
 
 
-class MeasuredUsage(Strict):
-    state: Literal['measured']
+class UsageCounts(Strict):
     input_tokens: StrictInt
     output_tokens: StrictInt
     cache_read_tokens: StrictInt
     cache_write_tokens: StrictInt
+
+
+class ModelUsageReceipt(UsageCounts):
+    request_evidence_id: DIGEST
+    response_model: ID
+
+
+class MeasuredUsage(UsageCounts):
+    state: Literal['measured']
+    requests: Annotated[list[ModelUsageReceipt], Field(min_length=1, max_length=MAX_USAGE_REQUESTS)] | None = Field(
+        default=None, exclude_if=lambda receipts: receipts is None)
 
 
 class HarnessResult(Strict):
@@ -209,7 +219,7 @@ class HarnessResult(Strict):
                 self.outcome != 'succeeded' or self.liveness != 'stopped_confirmed'
                 or self.model_evidence.selected not in METERED_MODELS
                 or self.model_evidence.reported != self.model_evidence.selected
-                or not measured_usage(self.usage.model_dump())):
+                or not measured_usage(self.usage.model_dump(), model=self.model_evidence.selected)):
             raise ValueError('Invalid measured WorkBuddy usage')
         if self.client_tool_call is not None and (not valid_call(self.client_tool_call) or self.output_blocks
                 or self.outcome != 'succeeded' or self.liveness != 'stopped_confirmed' or self.native_completion.stop_reason):

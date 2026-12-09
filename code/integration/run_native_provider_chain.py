@@ -4,10 +4,11 @@ Run with Native src and integration/ on PYTHONPATH. No accounts,
 repositories of users/keys, billing database or real model are involved.
 """
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -105,7 +106,11 @@ def main():
                         workspace=str(root), model_id=model_id, prompt=messages[0]['content'], expected_account_digest=digest(),
                         timeout=20, cleanup_timeout=6, on_event=on_event, cancellation=cancellation, mcp_handoff=mcp_handoff)
                     if result['fault']:
-                        print(json.dumps({'fixture_fault': result['fault'], 'session': result['session']['failure_code']}), flush=True)
+                        summary = result['session']
+                        print(json.dumps({'fixture_fault': result['fault'], 'session': summary['failure_code'],
+                                          'setup': summary['last_setup_step'], 'fault': summary['fault'],
+                                          'stderr_bytes': result.get('stderr_bytes'),
+                                          'frame': summary.get('first_failed_frame')}), flush=True)
                     return result
                 output, stop_reason = ('PONG', 'max_tokens') if effective == '4' else ('Fixture first response', 'end_turn')
                 on_event({'type': 'text_delta', 'text': output})
@@ -166,7 +171,20 @@ def main():
                 result = json.loads(calls[3][2].split('\n', 1)[1])[-1]
                 assert result['role'] == 'tool' and result['content'] == '42'
                 assert store.capabilities(store.scope)['queue']['active_tasks'] == 0
-                print('PASS: stock DSH Agent Loop, one client tool execution, matching continuation, and terminal permission denial')
+                with closing(sqlite3.connect((root/'ledger.sqlite').as_uri() + '?mode=ro', uri=True)) as db:
+                    receipts = [json.loads(row[0])['usage'] for row in db.execute(
+                        'SELECT result FROM harness_tasks WHERE result IS NOT NULL AND json_extract(result, \'$.usage.state\') = \'measured\'')]
+                by_count = {len(usage['requests']): usage for usage in receipts}
+                assert len(receipts) == 2 and set(by_count) == {1, 3}
+                keys = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens')
+                for count, wanted in ((3, [(2, 1, 1, 1), (3, 1, 2, 1), (7, 1, 1, 0)]), (1, [(15, 2, 4, 1)])):
+                    usage = by_count[count]
+                    rows = usage['requests']
+                    assert len({row['request_evidence_id'] for row in rows}) == count
+                    assert all(row['response_model'] == fixture_deepseek for row in rows)
+                    assert sorted(tuple(row[key] for key in keys) for row in rows) == wanted
+                    assert tuple(usage[key] for key in keys) == tuple(map(sum, zip(*wanted)))
+                print('PASS: stock DSH tool round, same-ID continuation, terminal refusal, and four metering receipts in Native Ledger')
             else:
                 print('PASS: stock DSH, stock Sub2API, Native HTTP Ledger/Provider, 2 simulated WorkBuddy starts')
         else:

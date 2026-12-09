@@ -10,7 +10,7 @@ import hashlib
 import json
 import math
 
-from .workbuddy_token_usage import COUNTERS, METERED_MODELS, measured_usage, token_count
+from .workbuddy_token_usage import COUNTERS, MAX_USAGE_REQUESTS, METERED_MODELS, measured_usage, token_count
 
 TOKEN_FIELDS = frozenset({
     'input_tokens', 'output_tokens', 'prompt_tokens', 'completion_tokens', 'total_tokens',
@@ -20,8 +20,9 @@ TOKEN_FIELDS = frozenset({
 })
 CREDIT_FIELDS = frozenset({'credit', 'credits'})
 _DETAIL = 'prompt_tokens_details.cached_tokens'
-_REQUEST_MODEL = 'codebuddy.ai/requestModelId'
 _RESPONSE_MODEL = 'codebuddy.ai/responseModelId'
+_MODEL_REQUEST = 'codebuddy.ai/modelRequestId'
+_MODEL_REQUEST_ALIAS = 'codebuddy.ai/llmMessageId'
 
 
 def _identity(value):
@@ -34,6 +35,10 @@ def _number(value, *, integer=False):
     return 0 <= value <= (2**53 - 1 if integer else 10**12) and math.isfinite(value)
 
 
+def _request_evidence_id(key):
+    return hashlib.sha256(json.dumps(key, separators=(',', ':')).encode()).hexdigest()
+
+
 class UsageEvidence:
     """Capture after bounded JSON/frame validation; expose only ACK-bound scope.
 
@@ -41,8 +46,8 @@ class UsageEvidence:
     are bounded. Conflicting revisions are flagged, never silently last-wins.
     Cost/context/session-total frames are deliberately not added to turn totals.
     """
-    def __init__(self, *, max_records=512, max_events=4096):
-        if (type(max_records) is not int or not 1 <= max_records <= 512
+    def __init__(self, *, max_records=MAX_USAGE_REQUESTS, max_events=4096):
+        if (type(max_records) is not int or not 1 <= max_records <= MAX_USAGE_REQUESTS
                 or type(max_events) is not int or not 1 <= max_events <= 65536):
             raise ValueError('USAGE_EVIDENCE_LIMIT_INVALID')
         self.max_records, self.max_events = max_records, max_events
@@ -71,7 +76,29 @@ class UsageEvidence:
             root_session = envelope.get('sessionId')
             run = meta.get('codebuddy.ai/requestId')
             root_run = meta.get('codebuddy.ai/rootRequestId')
-            message = meta.get('codebuddy.ai/messageId')
+            # The pinned SDK carries the generation ID as messageId on usage,
+            # and as modelRequestId / llmMessageId on the assistant message.
+            has_usage = 'usage' in meta
+            has_model = _RESPONSE_MODEL in meta and (
+                has_usage or update.get('sessionUpdate') in ('agent_message', 'agent_thought'))
+            message = None
+            if has_usage or has_model:
+                request = meta.get(_MODEL_REQUEST)
+                alias = meta.get(_MODEL_REQUEST_ALIAS)
+                if (_MODEL_REQUEST in meta and not _identity(request)
+                        or _MODEL_REQUEST_ALIAS in meta and not _identity(alias)
+                        or request is not None and alias is not None and request != alias):
+                    self._issues.add('identity_conflict')
+                    return
+                message = request or alias
+                if has_usage and update.get('sessionUpdate') == 'usage_update':
+                    usage_id = meta.get('codebuddy.ai/messageId')
+                    if message is not None and 'codebuddy.ai/messageId' in meta and message != usage_id:
+                        self._issues.add('identity_conflict')
+                        return
+                    message = usage_id if 'codebuddy.ai/messageId' in meta else message
+                elif has_usage and message is None:
+                    message = meta.get('codebuddy.ai/messageId')
             child = meta.get('codebuddy.ai/subagent')
             if child is None and root_run is None:
                 root_run = run
@@ -83,18 +110,10 @@ class UsageEvidence:
             attributed = (all(_identity(v) for v in (root_session, root_run, session, run, message))
                           and (root_run == run if child is None else type(child) is dict and session != root_session))
             key = (root_session, root_run, session, run, message) if attributed else None
-            if key and (_REQUEST_MODEL in meta or _RESPONSE_MODEL in meta):
-                models = self._models.get(key)
-                if models is None and len(self._models) < self.max_records:
-                    models = self._models[key] = {}
-                if models is None:
-                    self._issues.add('record_limit')
-                else:
-                    for field in (_REQUEST_MODEL, _RESPONSE_MODEL):
-                        if field in meta:
-                            value = meta[field]
-                            self._remember(models, field, value if _identity(value) else None)
-            if 'usage' not in meta:
+            if key and has_model:
+                value = meta[_RESPONSE_MODEL]
+                self._remember(self._models, key, value if _identity(value) else None)
+            if not has_usage:
                 if update.get('sessionUpdate') == 'usage_update':
                     self._scope_only += 1
                 return
@@ -196,27 +215,26 @@ class UsageEvidence:
         if terminal is None or self._issues or model not in METERED_MODELS:
             return None
         records = [(key, record) for key, record in self._records.items() if key[:2] == (session, run)]
-        totals = [0] * len(COUNTERS)
+        receipts = []
         for key, record in records:
-            models = self._models.get(key, {})
-            # The pinned SDK may omit model metadata on the one primary model
-            # request. Multiple requests need an explicit model for each one.
-            default = model if len(records) == 1 else None
-            if (key[2] != session or models.get(_REQUEST_MODEL, default) != model
-                    or models.get(_RESPONSE_MODEL, model) != model
+            # The SDK elides the response field both for an exact echo and when
+            # no upstream model is reported. The request value cannot tell them apart.
+            if (key[2] != session or self._models.get(key) != model
                     or record['issues'] - {'unsupported_native_fields'}):
                 return None
             partition = self._partition(record['fields'])
             if partition is None:
                 return None
-            totals = [a + b for a, b in zip(totals, partition)]
-        full, output, read, write = totals
+            receipts.append({'request_evidence_id': _request_evidence_id(key), 'response_model': model,
+                             **dict(zip(COUNTERS, partition))})
+        totals = {key: sum(row[key] for row in receipts) for key in COUNTERS}
+        full, output, read, write = (totals[key] for key in COUNTERS)
         (terminal_input, terminal_output, terminal_total), caches = terminal
         if (terminal_output != output or terminal_input != full or terminal_total != full + output
                 or any(value is not None and value != actual for value, actual in zip(caches, (read, write)))):
             return None
-        usage = {'state': 'measured', **dict(zip(COUNTERS, totals))}
-        return usage if measured_usage(usage) else None
+        usage = {'state': 'measured', **totals, 'requests': sorted(receipts, key=lambda row: row['request_evidence_id'])}
+        return usage if measured_usage(usage, model=model) else None
 
     def summary(self, root_session, root_run, *, accepted=False, terminal_observed=False):
         result = {'schema_version': 'native-metering-evidence-v1', 'state': 'unknown',
@@ -230,8 +248,7 @@ class UsageEvidence:
         for key, record in sorted(self._records.items()):
             if key[:2] != (root_session, root_run):
                 continue
-            opaque = hashlib.sha256(json.dumps(key, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
-            result['records'].append({'request_evidence_id': opaque,
+            result['records'].append({'request_evidence_id': _request_evidence_id(key),
                                       'scope': 'root' if key[2] == root_session else 'subagent',
                                       'native_fields': dict(record['fields']),
                                       'issues': sorted(record['issues']),

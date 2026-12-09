@@ -294,7 +294,7 @@ class Runner:
         expected = task['request']['binding']['native_model']
         if (result['usage'] != {'state': 'unknown'}
                 and (expected not in METERED_MODELS or result['outcome'] != 'succeeded'
-                     or result['liveness'] != 'stopped_confirmed' or not measured_usage(result['usage']))):
+                     or result['liveness'] != 'stopped_confirmed' or not measured_usage(result['usage'], model=expected))):
             raise ValueError('Invalid measured WorkBuddy usage')
         evidence = result['model_evidence']
         if not isinstance(evidence, dict) or set(evidence) != {'selected', 'reported'}:

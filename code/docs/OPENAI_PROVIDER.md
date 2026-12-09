@@ -79,7 +79,9 @@ DSH 回传 `role: "tool"` 后，Native 以原模型、资源域、原调用 ID�
 
 当前每轮向 DSH 交接一个普通函数，后续可继续发起不同函数。支持 `auto`、`none`、`required` 和指定函数。多个不同提案、缺少目录证据、以及无法证明终态的交接各有明确状态。`strict: true`、非函数工具和非文本工具结果未纳入这一合同。工具定义和历史也受原请求大小上限约束。WorkBuddy 原有本机工具和审批沿用既有规则。
 
-固定 WorkBuddy Node 的 DeepSeek-V4.1-Flash、GLM-5.3-Flash 路由优先核对官方用量。每个 Native 请求创建一个新会话。按会话、原生轮次和模型请求 ID 去重汇总原始输入、输出、缓存读写，并与同轮的会话终态快照核对。只在选模回读、原生终态、会话关闭与清理均确认，且原始分项和终态合计一致时保存 `usage.state: measured`。发现计量缺项、子代理、显式模型不一致或计数冲突时保留 `unknown`。缓存命中使用原始命中和明细；通用缓存读字段的零值可能与真实命中不同。WorkBuddy 有时不附独立响应模型 ID，此计量不等同于实际模型结算凭证。
+固定 WorkBuddy Node 的 DeepSeek-V4.1-Flash、GLM-5.3-Flash 路由每个 Native 请求创建一个新会话。`usage_update._meta.usage` 的 `codebuddy.ai/messageId` 按会话和轮次关联完整 `agent_message` 上的 `codebuddy.ai/modelRequestId` 或其同值别名 `codebuddy.ai/llmMessageId`，从同一个模型请求取得 `responseModelId`。`agent_message.messageId` 是显示消息身份。按模型请求去重后，逐笔分项与同轮会话终态快照核对。
+
+原生选模、逐笔实际模型、原生终态、会话关闭与进程清理均确认，且各项 Token 对账一致时，Native Ledger 在终态 `usage.requests` 保存每笔的脱敏请求标识、实际响应模型和四项 Token。缺少响应模型、模型与计价路由不同、子代理或计数冲突时保留 `unknown`。固定 SDK 在上游模型与请求 ID 相同以及上游未报告模型两种情况下都可能省略 `responseModelId`，此时按选模值计价会失去可核验性。缓存命中使用原始命中和明细。通用缓存读字段的零值可能与真实命中不同。
 
 已核对用量随每个请求的终态入账。非流式响应含标准 `usage`，流式请求设置 `stream_options.include_usage=true` 时，在结束原因之后、`[DONE]` 之前发一条 `choices: []` 的用量帧。`prompt_tokens` 包含缓存读写，`prompt_tokens_details.cached_tokens` 与 `cache_write_tokens` 各自表示缓存读和写；计价的未命中输入为 `prompt_tokens - cached_tokens - cache_write_tokens`。工具提案与工具结果续接属于两个 Native 请求，各发各自的用量。同键回读复用已入账结果。历史 `unknown` 结果仍省略 `usage`，也不填零；若下游显示零，需以有无原生回执为准。
 

@@ -57,14 +57,21 @@ def tool_terminal(*, answered):
     if CURRENT != 'deepseek-v4.1-flash':
         update('state_update', state='idle', stopReason='end_turn')
         return
-    full, output, read, write = (15, 2, 4, 1) if answered else (12, 3, 4, 2)
-    raw = dict(prompt_tokens=full, completion_tokens=output, total_tokens=full+output,
-               prompt_cache_hit_tokens=read, prompt_cache_miss_tokens=full-read-write,
-               prompt_cache_write_tokens=write, cache_read_input_tokens=0,
-               prompt_tokens_details={'cached_tokens': read})
-    meta = {**META, 'codebuddy.ai/messageId': 'synthetic-model-call', 'usage': raw}
-    for _ in range(2):
+    calls = [(15, 2, 4, 1)] if answered else [(7, 1, 1, 0), (3, 1, 2, 1), (2, 1, 1, 1)]
+    for i, (full, output, read, write) in enumerate(calls):
+        generation = 'synthetic-model-call-' + str(i)
+        update('agent_message', messageId='synthetic-display-' + str(i),
+               _meta={**META, 'codebuddy.ai/modelRequestId': generation,
+                      'codebuddy.ai/requestModelId': 'fixture-vendor-request-alias',
+                      'codebuddy.ai/llmMessageId': generation, 'codebuddy.ai/responseModelId': CURRENT})
+        raw = dict(prompt_tokens=full, completion_tokens=output, total_tokens=full+output,
+                   prompt_cache_hit_tokens=read, prompt_cache_miss_tokens=full-read-write,
+                   prompt_cache_write_tokens=write, cache_read_input_tokens=0,
+                   prompt_tokens_details={'cached_tokens': read})
+        meta = {**META, 'codebuddy.ai/messageId': generation, 'usage': raw}
         update('usage_update', used=1000, size=10000, _meta=meta)
+        update('usage_update', used=1000, size=10000, _meta=meta)
+    full, output, read, write = map(sum, zip(*calls))
     update('state_update', state='idle', stopReason='end_turn', usage=dict(inputTokens=full,
            outputTokens=output, totalTokens=full+output, cachedReadTokens=read, cachedWriteTokens=write))
 
