@@ -13,11 +13,15 @@ from native_harness_api.ledger_contract import (
 )
 from native_harness_api.ledger_store import NativeLedger
 from native_harness_api.ledger_http import LedgerHTTP
+from native_harness_api.bridge_client import BridgeClient, HTTPTransport, NodeClient
 from native_harness_api.contracts import Binding, MAX_REQUEST_BYTES, TASK_WAIT_MS, canonical, envelope
 from native_harness_api.contracts import Identity as RequestIdentity
 from native_harness_api.errors import ChannelError
+from native_harness_api.facade import Service
 from native_harness_api.ledger_events import MAX_TEXT_BYTES
-from native_harness_api.openai_provider import normalize_provider_request
+from native_harness_api.openai_provider import OpenAIProvider, normalize_provider_request
+from native_harness_api.workbuddy_chat import MAX_WORKBUDDY_HTTP_BYTES, MAX_WORKBUDDY_REQUEST_BYTES
+from tests.fakes.server import running
 
 
 class NativeLedgerEventFormatTests(unittest.TestCase):
@@ -106,7 +110,7 @@ class NativeLedgerEventFormatTests(unittest.TestCase):
 
     def test_workbuddy_chat_fits_request_budget_even_with_duplicated_wire_messages(self):
         history = [{'role': 'system', 'content': 'Example DSH instructions.'},
-                   {'role': 'user', 'content': '测试记录' * 3200},
+                   {'role': 'user', 'content': '测试记录' * 65000},
                    {'role': 'assistant', 'content': 'Prior response.'},
                    {'role': 'user', 'content': 'Please continue.'}]
         request, stream = normalize_provider_request({
@@ -117,9 +121,11 @@ class NativeLedgerEventFormatTests(unittest.TestCase):
         identity = RequestIdentity('source', 'tenant', 'principal', 'long-chat')
         payload = envelope(identity, request, Binding(**self.binding.wire()), 'ledger')
         self.assertTrue(stream)
-        self.assertLess(len(canonical(request).encode()), MAX_REQUEST_BYTES)
+        self.assertGreater(len(canonical(request).encode()), 750 * 1024)
+        self.assertLess(len(canonical(request).encode()), MAX_WORKBUDDY_REQUEST_BYTES)
         self.assertGreater(len(canonical(payload).encode()), MAX_REQUEST_BYTES)
         http = LedgerHTTP(self.ledger, 'source-secret-123456', 'node-secret-123456')
+        self.assertLess(len(canonical(payload).encode()), http.max_body_bytes)
         headers = HTTPMessage()
         headers['Authorization'] = 'Bearer source-secret-123456'
         status, task, _ = http.handle('POST', '/bridge/v1/tasks', headers, payload)
@@ -129,10 +135,45 @@ class NativeLedgerEventFormatTests(unittest.TestCase):
         _, replay, _ = http.handle('GET', '/bridge/v1/tasks/by-origin/' + identity.origin_key, headers, None)
         self.assertEqual(replay['remote_task_id'], task['remote_task_id'])
 
+    def test_large_openai_request_crosses_http_and_is_readable_by_the_node(self):
+        payload = {'model': self.binding.model_alias, 'max_completion_tokens': 128000,
+                   'messages': [{'role': 'system', 'content': 'DSH instructions.'},
+                                {'role': 'user', 'content': '文档😀' * 78000},
+                                {'role': 'assistant', 'content': 'Previous reply.'},
+                                {'role': 'user', 'content': 'Continue.'}]}
+        self.assertGreater(len(canonical(payload).encode()), MAX_REQUEST_BYTES)
+        expected, _ = normalize_provider_request(payload, workbuddy_chat=True)
+        with running(LedgerHTTP(self.ledger, 'source-secret-123456', 'node-secret-123456')) as ledger_url:
+            binding = Binding(**self.binding.wire())
+            bridge = BridgeClient(ledger_url, 'source-secret-123456', 'ledger')
+            service = Service('source', bridge, {binding.model_alias: binding}, True, ('tenant', 'principal'))
+            token = 'fixture-provider-token'
+            app = OpenAIProvider({token: service}, mode='workbuddy_local_trial',
+                                 wait_seconds=0, workbuddy_chat=True)
+            self.assertEqual(app.max_body_bytes, MAX_WORKBUDDY_HTTP_BYTES)
+            with running(app) as provider_url:
+                client = HTTPTransport(provider_url, token)
+                with self.assertRaises(ChannelError) as accepted:
+                    client.request('POST', '/v1/chat/completions', payload,
+                                   extra_headers={'Idempotency-Key': 'fixture-large'})
+            self.assertEqual(accepted.exception.code, 'TASK_WAIT_TIMEOUT')
+            self.assertIs(accepted.exception.accepted, True)
+            offer = NodeClient(ledger_url, 'node-secret-123456').next_task()
+            self.assertEqual(offer.task['request']['client_request'], expected)
+            self.assertEqual(bridge.lookup(offer.task['origin_key'])['remote_task_id'], offer.task_id)
+
     def test_oversized_normalized_request_is_rejected_before_creating_task(self):
         identity = RequestIdentity('source', 'tenant', 'principal', 'oversized-chat')
         request = {'model': self.binding.model_alias, 'stream': False, 'n': 1,
-                   'messages': [{'role': 'user', 'content': '测试' * 12000}]}
+                   'messages': [{'role': 'user', 'content': 'x'}]}
+        request['messages'][0]['content'] += 'x' * (
+            MAX_WORKBUDDY_REQUEST_BYTES - len(canonical(request).encode())
+        )
+        exact = envelope(RequestIdentity('source', 'tenant', 'principal', 'exact-boundary'),
+                         request, Binding(**self.binding.wire()), 'ledger')
+        accepted = self.ledger.create_harness_task(self.scope, exact)
+        self.assertEqual(accepted['request_digest'], exact['request_digest'])
+        request['messages'][0]['content'] += 'x'
         payload = envelope(identity, request, Binding(**self.binding.wire()), 'ledger')
         with self.assertRaises(ChannelError) as error:
             self.ledger.create_harness_task(self.scope, payload)

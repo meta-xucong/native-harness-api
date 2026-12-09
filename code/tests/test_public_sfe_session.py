@@ -4,6 +4,7 @@ import json
 import unittest
 from native_harness_api.public_sfe_session import PublicSfeSession, account_identity_digest
 from native_harness_api.beta15_reducer import REQUEST_ID
+from native_harness_api.workbuddy_chat import MAX_WORKBUDDY_PROMPT_FRAME_BYTES
 
 
 def wire(v): return json.dumps(v).encode()
@@ -63,6 +64,18 @@ class PublicSfeSessionTests(unittest.TestCase):
         self.assertEqual(p.evidence()['usage'], {'state': 'unknown'})
         event(p, terminal('cancelled'))
         self.assertEqual(p.evidence()['outcome'], 'indeterminate')
+
+    def test_large_unicode_prompt_round_trips_in_a_single_utf8_frame(self):
+        p = self.selected()
+        text = '中文😀"' * 65000
+        frame, = p.prompt(text)
+        self.assertGreater(len(frame), 262144)
+        self.assertLess(len(frame), MAX_WORKBUDDY_PROMPT_FRAME_BYTES)
+        self.assertEqual(unpack([frame])[0]['params']['prompt'], [{'type': 'text', 'text': text}])
+        event(p, text_event())
+        event(p, terminal())
+        response(p, unpack([frame])[0], {'messageId': 'input', '_meta': {REQUEST_ID: 'run'}})
+        self.assertEqual(p.evidence()['outcome'], 'succeeded')
     def test_anonymous_and_inconsistent_auth_rejected(self):
         for a, s in [({'state': 'unauthenticated', 'mode': None, 'account': None}, None),
                      (identity(), {'authenticated': False}), (identity(), {'authenticated': 1}),

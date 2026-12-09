@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 from .errors import ChannelError
-from .workbuddy_chat import MAX_REQUESTED_OUTPUT, OUTPUT_LIMIT_FIELD
+from .workbuddy_chat import MAX_REQUESTED_OUTPUT, MAX_WORKBUDDY_REQUEST_BYTES, OUTPUT_LIMIT_FIELD
 from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, TOOL_ERRORS, TOOL_REQUEST_FIELDS,
                                     allow_client_tools, client_call_id, valid_parent, valid_tool_request)
 from .workbuddy_token_usage import MAX_USAGE_WIRE_BYTES, METERED_MODELS, measured_usage, openai_usage
@@ -15,7 +15,13 @@ TASK_WAIT_MS = 2000
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_RESULT_BYTES = 256 * 1024  # Aggregate decoded UTF-8 text/refusal bytes.
 MAX_RESULT_WIRE_BYTES = 6 * MAX_RESULT_BYTES + 4096 + MAX_USAGE_WIRE_BYTES
+# GET task carries both copies of the request alongside its terminal result.
+MAX_TASK_WIRE_BYTES = MAX_RESULT_WIRE_BYTES + 2 * MAX_WORKBUDDY_REQUEST_BYTES + 16 * 1024
 ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
+def request_budget(model):
+    return MAX_WORKBUDDY_REQUEST_BYTES if model.startswith("workbuddy-") else MAX_REQUEST_BYTES
 
 
 def identifier(value, *, code="INVALID_IDENTITY"):
@@ -96,7 +102,7 @@ def normalize_request(value):
             if not model.startswith('workbuddy-') or not validate(value[field]):
                 raise ChannelError('INVALID_CLIENT_TOOL_CONTRACT', 400, param=field)
             result[field] = value[field]
-    if len(canonical(result).encode()) > MAX_REQUEST_BYTES:
+    if len(canonical(result).encode()) > request_budget(model):
         raise ChannelError("BODY_TOO_LARGE", 413)
     return result  # user is ignored and is not part of execution semantics/digest
 

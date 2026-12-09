@@ -10,10 +10,10 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError, model_validator
 from pydantic_core import PydanticCustomError
 
-from .contracts import MAX_REQUEST_BYTES, MAX_RESULT_WIRE_BYTES
+from .contracts import MAX_RESULT_WIRE_BYTES, request_budget
 from .errors import ChannelError
 from .text_adapters import TEXT_ALIAS_PREFIXES
-from .workbuddy_chat import MAX_REQUESTED_OUTPUT
+from .workbuddy_chat import MAX_REQUESTED_OUTPUT, MAX_WORKBUDDY_REQUEST_BYTES
 from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, allow_client_tools, valid_call,
                                     valid_parent, valid_tool_request)
 from .workbuddy_token_usage import MAX_USAGE_REQUESTS, METERED_MODELS, measured_usage
@@ -72,7 +72,7 @@ class Identity(Strict):
 
 class Message(Strict):
     role: Literal['user', 'assistant']
-    content: Annotated[StrictStr, Field(min_length=1, max_length=MAX_REQUEST_BYTES)]
+    content: Annotated[StrictStr, Field(min_length=1, max_length=MAX_WORKBUDDY_REQUEST_BYTES)]
 
     @model_validator(mode='after')
     def nonblank(self):
@@ -130,7 +130,7 @@ class HarnessCreate(Strict):
             raise ValueError('Frozen request mismatch')
         # The wire envelope repeats messages. Apply the budget to the same
         # canonical request as the Provider, with the copy checked above.
-        if len(client_bytes) > MAX_REQUEST_BYTES:
+        if len(client_bytes) > request_budget(request.client_request.model):
             raise PydanticCustomError('harness_body_too_large', 'Request too large')
         return self
 

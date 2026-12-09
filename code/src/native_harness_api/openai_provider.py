@@ -10,12 +10,12 @@ import time
 import threading
 import uuid
 
-from .contracts import MAX_RESULT_BYTES, Identity, canonical, checked_task, completion, digest, envelope, identifier, normalize_request
+from .contracts import MAX_REQUEST_BYTES, MAX_RESULT_BYTES, Identity, canonical, checked_task, completion, digest, envelope, identifier, normalize_request
 from .errors import ChannelError
 from .event_contract import project_events
 from .facade import Facade
 from .http_server import EventStream, single_header
-from .workbuddy_chat import MAX_REQUESTED_OUTPUT, OUTPUT_LIMIT_FIELD, text_history
+from .workbuddy_chat import MAX_REQUESTED_OUTPUT, MAX_WORKBUDDY_HTTP_BYTES, OUTPUT_LIMIT_FIELD, text_history
 from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, TOOL_REQUEST_FIELDS, client_call_task,
                                     normalize_tools, same_client_call)
 
@@ -139,6 +139,7 @@ class OpenAIProvider:
         self.services = self.core.services
         self.workbuddy_chat = workbuddy_chat
         self.workbuddy_client_tools = workbuddy_client_tools
+        self.max_body_bytes = MAX_WORKBUDDY_HTTP_BYTES if workbuddy_chat else MAX_REQUEST_BYTES
         self.wait_seconds, self.poll_seconds = wait_seconds, poll_seconds
         self._bridge_io = threading.Lock()
 

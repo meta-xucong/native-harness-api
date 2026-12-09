@@ -4,7 +4,7 @@ Sub2API 继续使用普通 OpenAI Provider。Provider 和 Windows Node 可以通
 
 Native 任务合同和事件事务来自同项目的 Render Bridge `c63479e135ac49d7a25a1c0d261b647d16679dbe`。服务保留 `/bridge/v1` 和 `/bridge/node/v1` 下 Provider 和 Node 使用的路径。服务端运行于需要 Pydantic 2 的 Python 环境。Windows Node 包继续使用自己的 Python 和 WorkBuddy 资产。任务服务在 `127.0.0.1` 上监听并使用独立 TLS 证书配置及 Source、Node 凭据。原 Sub2API Key 和 Provider bearer 仍属于各自的接入层。
 
-建单时，64 KiB 按规范化后的 `client_request` 的 UTF-8 JSON 字节数计算。账本封装中的消息副本必须和原消息一致。身份、请求摘要和模型绑定继续核对，任务协议和 HTTP 请求体上限保持原值。规范化请求超限返回 HTTP 413 `BODY_TOO_LARGE`，封装无效时返回 HTTP 422 `invalid_harness_request`。
+建单时按规范化后的 `client_request` 的 UTF-8 JSON 字节数计算。WorkBuddy 的预算为 768 KiB，其余模型为 64 KiB。账本封装的消息与原请求消息必须一致，身份、请求摘要和模型绑定继续核对。两份消息和协议元数据仍可放进原 Ledger HTTP 请求体预算。读回预算覆盖同一条大请求及其终态结果。规范化请求超限返回 HTTP 413 `BODY_TOO_LARGE`，封装无效时返回 HTTP 422 `invalid_harness_request`。
 
 支持长轮询的 Native 服务通过 Node 心跳回执返回 `native_task_wait_ms: 2000`。持续运行的 Node 可在同一任务查询接口带 `X-Native-Task-Wait-Ms: 2000`，无任务时等待至多两秒，有任务提交入账后立即唤醒。等待期间不占用 SQLite 事务。单次检查、恢复和不公布此能力的 Bridge 保持原来的请求方式及 `poll_seconds` 行为。Node 仍凭原领取、启动授权和 journal 执行。
 

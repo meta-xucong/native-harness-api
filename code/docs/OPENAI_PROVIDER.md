@@ -65,7 +65,8 @@ Facade 只监听 `127.0.0.1:8790`。用 [Native 反代片段](../deploy/native-h
 - 有效上限相同时，常驻模式继续复用同一个宿主。改变有效上限时，确认原宿主清理后再启动新宿主，然后领单。无上限请求沿用之前的默认行为。
 - WorkBuddy 确认原轮次因上限停止、有文本且进程清理成功时，JSON 和 SSE 返回 `finish_reason: "length"`。SSE 完成后发 `[DONE]`。上限终止但无文本时返回明确问题，缺失终态或清理证据仍按原规则处理。
 - 支持纯文本 `system`、`developer` 和多轮历史，将原消息内容和角色写入一次原生 prompt 的会话记录。WorkBuddy 自带规则仍生效，角色记录属于输入上下文。`store: false` 表示不用存储式 completion，Native 自身的任务记录仍照常保留。
-- 请求体和规范化请求各受 64 KiB 的 UTF-8 JSON 上限约束。历史、系统说明和工具定义均参与计算。超过上限时返回 HTTP 413 `BODY_TOO_LARGE`。账本校验使用相同的规范化请求字节数。
+- 启用 WorkBuddy 文本兼容时，OpenAI 请求体最大 1 MiB，WorkBuddy 规范化请求最大 768 KiB，最多接受 256 条历史消息。上下文、系统说明和工具定义均参与 UTF-8 JSON 字节计算。任一字节限制超出时在建单前返回 HTTP 413 `BODY_TOO_LARGE`。模型的 Token 窗口与 WorkBuddy 自带上下文另由原生 Harness 决定。
+- 扩容时先更新 Windows Node，再更新 Native Ledger，最后更新 Facade。三者可沿用原配置、账本、任务 ID、幂等键和 journal。维持原单槽，原生 Sub2API 和 DSH 继续使用现有配置。已有旧任务可照常回读。
 - 默认的文本兼容模式对客户端函数返回 `CLIENT_TOOLS_UNSUPPORTED`。需要 DSH 工具回合时，在同一 Native Facade 上另设 `"workbuddy_client_tools": true`。两项开关均为 Native 配置，使用原 WorkBuddy 登录、404token 用户 Key、Sub2API Provider 和模型映射。
 
 ### WorkBuddy 客户端工具回合

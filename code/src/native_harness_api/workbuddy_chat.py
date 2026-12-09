@@ -5,6 +5,13 @@ from .workbuddy_tool_contract import MAX_ARGUMENT_BYTES, client_call_task, valid
 
 OUTPUT_LIMIT_FIELD = "workbuddy_max_output_tokens"
 MAX_REQUESTED_OUTPUT = 2**31 - 1
+# Two copies of a 768 KiB request plus metadata fit the existing Ledger
+# submission body limit, while leaving the SDK's 4 MiB message cap intact.
+MAX_WORKBUDDY_REQUEST_BYTES = 768 * 1024
+MAX_WORKBUDDY_HTTP_BYTES = 1024 * 1024
+# The canonical request budget already accounts for JSON escaping of the text.
+# The prompt frame needs room for its own RPC and session fields.
+MAX_WORKBUDDY_PROMPT_FRAME_BYTES = MAX_WORKBUDDY_REQUEST_BYTES + 4096
 CLI_OUTPUT_CEILING = 100_000
 CLI_OUTPUT_ENV = "CODEBUDDY_CODE_MAX_OUTPUT_TOKENS"
 
@@ -50,7 +57,7 @@ def history_tool_call(item):
 
 
 def text_history(messages, *, client_tools=False):
-    if not isinstance(messages, list) or not 1 <= len(messages) <= 64:
+    if not isinstance(messages, list) or not 1 <= len(messages) <= 256:
         raise ChannelError("INVALID_MESSAGES", 400, param="messages")
     history, pending, seen = [], {}, set()
     parent = None

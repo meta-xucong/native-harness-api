@@ -12,6 +12,7 @@ import time
 from .owned_exit_probe import pre_force_exit_probe
 from .public_sfe_session import PublicSfeSession
 from .stage_timing import timed_stage
+from .workbuddy_chat import MAX_WORKBUDDY_PROMPT_FRAME_BYTES
 
 
 class PublicSfeOwnedSession:
@@ -129,7 +130,7 @@ class PublicSfeOwnedSession:
         try:
             for frame in frames:
                 if (type(frame) is not bytes or not frame.endswith(b'\n') or
-                        len(frame) > self.MAX_FRAME + 1 or b'\n' in frame[:-1]):
+                        len(frame) > MAX_WORKBUDDY_PROMPT_FRAME_BYTES or b'\n' in frame[:-1]):
                     raise ValueError()
                 if self._closing or self.stdin_eof_sent or self._io_fault or time.monotonic() >= deadline:
                     raise ValueError()
