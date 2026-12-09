@@ -293,6 +293,9 @@ class PublicSfeSession:
     def _check_account(self, value):
         check(account(value) and account_identity_digest(value['account']) == self.expected_account_digest)
 
+    def _check_auth_status(self, authenticated):
+        check(authenticated is True)
+
     def receive(self, frame):
         kind, method = 'invalid_frame_structure', None
         v = None
@@ -367,7 +370,8 @@ class PublicSfeSession:
                 self._account = True
                 return (self._request('auth/status', {}),)
             check(method == 'auth/status' and keys(r, ('authenticated',), ('message', '_meta')) and meta(r)
-                  and r['authenticated'] is True and (r.get('message') is None or type(r['message']) is str))
+                  and type(r['authenticated']) is bool and (r.get('message') is None or type(r['message']) is str))
+            self._check_auth_status(r['authenticated'])
             self._ready = True
             return ()
         except FrameDecodeError as failure:
