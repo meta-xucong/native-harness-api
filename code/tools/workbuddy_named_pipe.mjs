@@ -9,6 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { observeAgentUsage } from './workbuddy_agent_usage.mjs';
 
 // The method names and value schemas are provided by the fixed official Client.
 const requests = {
@@ -26,7 +27,7 @@ function rpcError(error) {
     message: 'WorkBuddy Client request failed' };
 }
 
-export async function relay({ createClient, endpoint, input, send, startupTiming }) {
+export async function relay({ createClient, endpoint, input, send, startupTiming, agentUsage }) {
   const reader = createInterface({ input, crlfDelay: Infinity });
   const early = [];
   const peerRequests = new Map();
@@ -88,11 +89,12 @@ export async function relay({ createClient, endpoint, input, send, startupTiming
         const initialization = client.initialization;
         const meta = initialization?._meta;
         const canExtendMeta = meta == null || (typeof meta === 'object' && !Array.isArray(meta));
-        const result = sdkHandshakeMs !== undefined && initialization && typeof initialization === 'object'
+        const result = (agentUsage || sdkHandshakeMs !== undefined) && initialization && typeof initialization === 'object'
           && !Array.isArray(initialization) && canExtendMeta
-          ? { ...initialization, _meta: { ...meta, 'native-harness/named-pipe-timing': {
-            ...startupTiming, sdk_handshake_ms: sdkHandshakeMs,
-          } } }
+          ? { ...initialization, _meta: { ...meta, ...(agentUsage ? { 'native-harness/agent-metering': 'v1' } : {}),
+            ...(sdkHandshakeMs === undefined ? {} : { 'native-harness/named-pipe-timing': {
+              ...startupTiming, sdk_handshake_ms: sdkHandshakeMs,
+            } }) } }
           : initialization;
         output({ id, result });
       } else if (method === 'initialized' && client && !initialized) {
@@ -107,7 +109,21 @@ export async function relay({ createClient, endpoint, input, send, startupTiming
         });
       } else if (initialized && Object.hasOwn(requests, method)) {
         const [group, name] = requests[method].split('.');
-        void client[group][name](params).then(
+        const invoke = async () => {
+          if (agentUsage && method === 'session/prompt') await agentUsage('start', params.sessionId);
+          if (agentUsage && method === 'session/close') {
+            const usage = await agentUsage('finish', params.sessionId);
+            if (usage) output({ method: 'native-harness/agentUsage', params: usage });
+          }
+          let request = params;
+          if (agentUsage && method === 'session/set_config_option') request = { ...params, type: 'id' };
+          if (agentUsage && method === 'session/new' && params.mcpServers?.length) {
+            request = { ...params, mcpServers: params.mcpServers.map(server => ({ ...server,
+              _meta: { ...server._meta, 'codebuddy.ai/waitForToolCatalog': true } })) };
+          }
+          return client[group][name](request);
+        };
+        void invoke().then(
           (result) => output({ id, result }),
           (error) => output({ id, error: rpcError(error) }),
         );
@@ -126,6 +142,44 @@ export async function relay({ createClient, endpoint, input, send, startupTiming
     await client?.close();
   }
   if (lostConnection) throw new Error('WorkBuddy Client disconnected');
+}
+
+function agentUsageChannel(child) {
+  let sequence = 0;
+  return (operation, sessionId) => new Promise(resolve => {
+    const id = ++sequence;
+    const finish = value => {
+      clearTimeout(timer);
+      child.off('message', receive);
+      child.off('disconnect', disconnected);
+      resolve(value);
+    };
+    const receive = message => { if (message?.id === id) finish(message.batch ?? null); };
+    const disconnected = () => finish(null);
+    const timer = setTimeout(disconnected, 1800);
+    child.on('message', receive);
+    child.once('disconnect', disconnected);
+    if (!child.connected) disconnected();
+    else child.send({ id, operation, sessionId }, error => { if (error) disconnected(); });
+  });
+}
+
+async function serveMetered(launcher, args) {
+  const { subscribe } = await import(pathToFileURL(join(dirname(launcher), 'package', 'cli', 'server.mjs')));
+  let active;
+  process.on('message', async ({ id, operation, sessionId }) => {
+    let batch = null;
+    try {
+      if (operation === 'start' && !active) active = { sessionId, observer: observeAgentUsage(subscribe, sessionId) };
+      if (operation === 'finish' && active?.sessionId === sessionId) {
+        const { observer } = active;
+        active = undefined;
+        batch = await observer.finish();
+      }
+    } catch { /* Account, execution and cleanup stay on the official ACP channel. */ }
+    if (process.connected) process.send({ id, batch }, () => {});
+  });
+  return serve(launcher, args);
 }
 
 async function serve(launcher, args) {
@@ -163,6 +217,8 @@ async function main(launcher, args) {
   // SDK-side console diagnostics also use stderr. Only the JSON messages below
   // use this adapter-owned stdout. The vendor CLI lives in the child process.
   globalThis.console = new Console({ stdout: process.stderr, stderr: process.stderr });
+  const metered = args[0] === '--native-agent-metering';
+  if (metered) args = args.slice(1);
   const timing = process.env.NATIVE_HARNESS_PIPE_TIMING === '1' ? {} : undefined;
   const sdk = join(dirname(launcher), 'package', 'lib', 'client', 'public.js');
   const loadSdk = async () => {
@@ -182,9 +238,9 @@ async function main(launcher, args) {
   let exit;
   try {
     const spawnStarted = performance.now();
-    child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--serve', launcher, ...args,
+    child = spawn(process.execPath, [fileURLToPath(import.meta.url), metered ? '--serve-metered' : '--serve', launcher, ...args,
       '--listen', url, '--ws-auth', 'capability-token', '--ws-token-file', tokenPath],
-    { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+    { stdio: metered ? ['pipe', 'ignore', 'ignore', 'ipc'] : ['pipe', 'ignore', 'ignore'], windowsHide: true });
     const spawnReturned = performance.now();
     if (timing) timing.child_spawn_ms = spawnReturned - spawnStarted;
     child.stdin.on('error', () => {});
@@ -202,7 +258,8 @@ async function main(launcher, args) {
     if (loaded.status === 'rejected') throw loaded.reason;
     const { createClient } = loaded.value;
     await relay({ createClient, endpoint: { url, headers: { Authorization: 'Bearer ' + token }, timeoutMs: 90000 },
-      input: process.stdin, startupTiming: timing, send: (message) => process.stdout.write(JSON.stringify(message) + '\n') });
+      input: process.stdin, startupTiming: timing, agentUsage: metered ? agentUsageChannel(child) : undefined,
+      send: (message) => process.stdout.write(JSON.stringify(message) + '\n') });
   } finally {
     child?.stdin.end();
     const code = exit ? await exit : null;
@@ -273,6 +330,7 @@ if (process.argv[1] && resolve(process.argv[1]).toLowerCase() === fileURLToPath(
   const [first, ...rest] = process.argv.slice(2);
   try {
     if (first === '--serve') await serve(rest[0], rest.slice(1));
+    else if (first === '--serve-metered') await serveMetered(rest[0], rest.slice(1));
     else if (first === '--connect-resident') await connectResident(rest[0]);
     else if (first === '--sandbox-center') await superviseSandboxCenter(rest[0]);
     else await main(first, rest);

@@ -61,7 +61,7 @@ def _codex(config, target, execution_timeout, _resident):
 def _workbuddy_entry(version, assets):
     return TextAdapter('workbuddy-', MappingProxyType({
         'platform': 'windows-x64', 'product_version': version,
-        'protocol_version': 'public-harness-0.2.0-beta.16', 'asset_identity': digest(assets),
+        'protocol_version': assets.get('protocol_version', 'public-harness-0.2.0-beta.16'), 'asset_identity': digest(assets),
         'policy_id': 'workbuddy-local-trial-v1',
     }), _workbuddy)
 

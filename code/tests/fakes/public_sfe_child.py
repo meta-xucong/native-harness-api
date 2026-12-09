@@ -57,21 +57,31 @@ def tool_terminal(*, answered):
     if CURRENT != 'deepseek-v4.1-flash':
         update('state_update', state='idle', stopReason='end_turn')
         return
-    calls = [(15, 2, 4, 1)] if answered else [(7, 1, 1, 0), (3, 1, 2, 1), (2, 1, 1, 1)]
-    for i, (full, output, read, write) in enumerate(calls):
-        generation = 'synthetic-model-call-' + str(i)
+    receipt_file = os.environ.get('NATIVE_FIXTURE_SDK_RECEIPTS')
+    if receipt_file:
+        first, second = json.loads(Path(receipt_file).read_text(encoding='utf-8'))
+        receipt = second if answered else first
+        if receipt['state'] != 'verified' or receipt['response_model'] != CURRENT:
+            raise RuntimeError('UNVERIFIED_SDK_FIXTURE_RECEIPT')
+        counters = [receipt['counts']]
+        records = [(receipt['model_request_id'], receipt['response_model'], receipt['native_usage'])]
+    else:
+        counters = [(15, 2, 4, 1)] if answered else [(7, 1, 1, 0), (3, 1, 2, 1), (2, 1, 1, 1)]
+        records = [('synthetic-model-call-' + str(i), CURRENT,
+                    dict(prompt_tokens=full, completion_tokens=output, total_tokens=full+output,
+                         prompt_cache_hit_tokens=read, prompt_cache_miss_tokens=full-read-write,
+                         prompt_cache_write_tokens=write, cache_read_input_tokens=0,
+                         prompt_tokens_details={'cached_tokens': read}))
+                   for i, (full, output, read, write) in enumerate(counters)]
+    for i, (generation, response_model, raw) in enumerate(records):
         update('agent_message', messageId='synthetic-display-' + str(i),
                _meta={**META, 'codebuddy.ai/modelRequestId': generation,
                       'codebuddy.ai/requestModelId': 'fixture-vendor-request-alias',
-                      'codebuddy.ai/llmMessageId': generation, 'codebuddy.ai/responseModelId': CURRENT})
-        raw = dict(prompt_tokens=full, completion_tokens=output, total_tokens=full+output,
-                   prompt_cache_hit_tokens=read, prompt_cache_miss_tokens=full-read-write,
-                   prompt_cache_write_tokens=write, cache_read_input_tokens=0,
-                   prompt_tokens_details={'cached_tokens': read})
+                      'codebuddy.ai/llmMessageId': generation, 'codebuddy.ai/responseModelId': response_model})
         meta = {**META, 'codebuddy.ai/messageId': generation, 'usage': raw}
         update('usage_update', used=1000, size=10000, _meta=meta)
         update('usage_update', used=1000, size=10000, _meta=meta)
-    full, output, read, write = map(sum, zip(*calls))
+    full, output, read, write = map(sum, zip(*counters))
     update('state_update', state='idle', stopReason='end_turn', usage=dict(inputTokens=full,
            outputTokens=output, totalTokens=full+output, cachedReadTokens=read, cachedWriteTokens=write))
 

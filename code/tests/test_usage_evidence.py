@@ -25,6 +25,28 @@ class UsageEvidenceTests(unittest.TestCase):
     def summary(self, evidence, **kwargs):
         return evidence.summary('root', 'run', accepted=True, **kwargs)
 
+    def test_agent_server_receipt_requires_the_same_run_and_explicit_response_model(self):
+        model = 'deepseek-v4.1-flash'
+        raw = {'prompt_tokens': 12, 'completion_tokens': 3, 'total_tokens': 15,
+               'prompt_cache_miss_tokens': 6, 'prompt_cache_hit_tokens': 4, 'prompt_cache_write_tokens': 2}
+        row = {'requestId': 'generation-a', 'responseModel': model, 'usage': raw}
+        batch = {'sessionId': 'root', 'runId': 'run', 'requests': [row], 'terminal': {
+            'inputTokens': 12, 'outputTokens': 3, 'totalTokens': 15, 'cachedReadTokens': 4}}
+        evidence = UsageEvidence()
+        receipt, = evidence.verified_agent_turn('root', 'run', model, batch)['requests']
+        self.assertEqual((receipt['response_model'], receipt['cache_write_tokens']), (model, 2))
+        for invalid in (
+            None, dict(batch, runId='another-run'), dict(batch, sessionId='another-session'),
+            dict(batch, requests=[dict(row, responseModel=None)]),
+            dict(batch, requests=[dict(row, responseModel='glm-5.3-flash')]),
+            dict(batch, requests=[row, row]),
+        ):
+            self.assertIsNone(evidence.verified_agent_turn('root', 'run', model, invalid))
+        evidence.observe({'sessionId': 'root', 'update': {'sessionUpdate': 'state_update', 'state': 'idle',
+                          'usage': {'inputTokens': 12, 'outputTokens': 3, 'totalTokens': 15, 'cachedWriteTokens': 0},
+                          '_meta': {REQUEST_ID: 'run'}}})
+        self.assertIsNone(evidence.verified_agent_turn('root', 'run', model, batch))
+
     def test_reconciles_raw_cache_hits_and_distinct_requests_against_terminal(self):
         e = UsageEvidence()
         model = 'deepseek-v4.1-flash'

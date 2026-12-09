@@ -10,7 +10,7 @@ from public_harness_catalog_assets import (
     AssetError, DECLARATION_TREES, MAX_FILE, declaration_archive_name,
     directory, regular, sha, tree_digest, SFE_TREE, NODE_TREE, EXE_SHA, NODE_EXE_SHA, OVERLAY_SHA,
 )
-from native_harness_api.workbuddy_node_assets import ADAPTER_ID, NODE_EXE, NODE_ENTRY, NODE_RELEASES, PIPE_ADAPTER_ID
+from native_harness_api.workbuddy_node_assets import ADAPTER_ID, AGENT_ADAPTER_ID, NODE_EXE, NODE_ENTRY, NODE_RELEASES, PIPE_ADAPTER_ID
 from native_harness_api.stage_timing import timed_stage
 from workbuddy_node_tools import NODE_STARTUP_TREE, lazy_tools_path, tool_tree
 
@@ -64,20 +64,22 @@ def node_tree_digest(root, name, *, file_pins=None):
         return tree_digest(root / name, declaration_stream=stream, file_pins=file_pins)
 
 
-def verify_node_runtime_assets(assets_root, *, adapter_id=ADAPTER_ID, verify_tools=False):
+def verify_node_runtime_assets(assets_root, *, adapter_id=ADAPTER_ID, verify_tools=False, node_assets_root=None):
     version, pins = NODE_RELEASES[adapter_id]
     root = checked_local_path(assets_root)
-    optional = lazy_tools_path(root)
+    node_root = root if node_assets_root is None else checked_local_path(node_assets_root)
+    optional = lazy_tools_path(node_root)
     for name in DECLARATION_TREES:
         with timed_stage(f'workbuddy.verify_{name}_tree'):
             file_pins = {NODE_EXE.removeprefix('node/'): pins['node_exe_sha256']} if name == 'node' else None
             expected = NODE_STARTUP_TREE if optional is not None and name == 'node' else pins[name]
-            if node_tree_digest(root, name, file_pins=file_pins) != expected:
+            tree_root = node_root if name == 'node' else root
+            if node_tree_digest(tree_root, name, file_pins=file_pins) != expected:
                 raise AssetError('NODE_RUNTIME_TREE_MISMATCH')
     if verify_tools and optional is not None:
         with optional.open('rb') as stream:
             tool_tree(stream)
-    node, launcher, product = (root / name for name in (NODE_EXE, NODE_ENTRY, 'product.json'))
+    node, launcher, product = node_root / NODE_EXE, root / NODE_ENTRY, root / 'product.json'
     with timed_stage('workbuddy.verify_entry_files'):
         regular(product)
         if sha(product) != pins['product_sha256']:
@@ -95,9 +97,11 @@ def workbuddy_command(assets):
     command += ['--stdio', '--strict-mcp-config', '--product-config', str(assets['product_config'])]
     if release:
         command.extend(release[1].get('host_args', ()))
-    if adapter_id == PIPE_ADAPTER_ID:
+    if adapter_id in (PIPE_ADAPTER_ID, AGENT_ADAPTER_ID):
         relay = Path(__file__).resolve().with_name('workbuddy_named_pipe.mjs')
         regular(relay)
         command.insert(1, str(relay))
         command.remove('--stdio')
+        if adapter_id == AGENT_ADAPTER_ID:
+            command.insert(3, '--native-agent-metering')
     return command

@@ -3,7 +3,10 @@
 LEGACY_ADAPTER_ID = 'workbuddy.public-node.v1'
 ADAPTER_ID = 'workbuddy.public-node.v2'
 PIPE_ADAPTER_ID = 'workbuddy.public-node.pipe.v1'
+AGENT_ADAPTER_ID = 'workbuddy.public-node.agentserver.v1'
 CLIENT_KIND = 'native-harness-windows-workbuddy-node-client'
+AGENT_CLIENT_KIND = 'native-harness-windows-workbuddy-agentserver-client'
+AGENT_SDK_VERSION = '0.2.0-snapshot-de2aaa6c1aa9e269fdfa7f6c33b8ca1a7c4bf140'
 NODE_EXE = 'node/node-v22.23.5-win-x64/node.exe'
 NODE_ENTRY = 'harness/launcher.mjs'
 PRODUCT_VERSION = '5.11.3'
@@ -22,8 +25,13 @@ LEGACY_NODE_ASSETS = {
 NODE_ASSETS = {**LEGACY_NODE_ASSETS,
                'product_sha256': 'e7b91f6ad620174abd1f8a97ca1a93221a80766517e815d28e01b26f2cf1e023',
                'host_args': HOST_ARGS}
+AGENT_SDK_ASSETS = {**NODE_ASSETS,
+                    'harness': {'sha256': 'd1c8512d5c5ffb38b877ea698920a69581fbab708bf01378f010f476cb1fefe0',
+                                'files': 4118, 'bytes': 145748885},
+                    'protocol_version': 'public-harness-' + AGENT_SDK_VERSION}
 NODE_RELEASES = {
     LEGACY_ADAPTER_ID: ('5.9.3', LEGACY_NODE_ASSETS),
     ADAPTER_ID: (PRODUCT_VERSION, NODE_ASSETS),
     PIPE_ADAPTER_ID: (PRODUCT_VERSION, NODE_ASSETS),
+    AGENT_ADAPTER_ID: (PRODUCT_VERSION, AGENT_SDK_ASSETS),
 }

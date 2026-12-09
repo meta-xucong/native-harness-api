@@ -61,6 +61,9 @@ class WorkBuddyNodeSession(PublicSfeSession):
         self._trace_pipe = trace_pipe
         self._session_new_intent_issued = False
         self._bootstrap_timing = None
+        self._agent_metering = False
+        self._agent_usage = None
+        self._agent_usage_received = False
 
     def _request(self, method, params, inner=None):
         if method in self._SETUP_REQUESTS:
@@ -95,6 +98,7 @@ class WorkBuddyNodeSession(PublicSfeSession):
         return self._NOT_READY_ERRORS.get(message, 'other')
 
     def _after_initialize(self, result):
+        self._agent_metering = (result.get('_meta') or {}).get('native-harness/agent-metering') == 'v1'
         if self._trace_pipe:
             timing = (result.get('_meta') or {}).get('native-harness/named-pipe-timing')
             if type(timing) is dict:
@@ -113,6 +117,13 @@ class WorkBuddyNodeSession(PublicSfeSession):
         return (self._request('product/read', {}),)
 
     def _incoming(self, value):
+        if self._agent_metering and value['method'] == 'native-harness/agentUsage' and 'id' not in value:
+            if self._agent_usage_received:
+                self._agent_usage = None
+            else:
+                self._agent_usage_received = True
+                self._agent_usage = value.get('params')
+            return ()
         if self._restoring and not self.ready and value['method'] in ('account/updated', 'product/updated'):
             check(keys(value, ('jsonrpc', 'method', 'params')) and self.tick())
             payload = value['params']
@@ -163,8 +174,9 @@ class WorkBuddyNodeSession(PublicSfeSession):
         if (reducer is not None and reducer.insert_acknowledged and result['model_confirmed']
                 and result['session_close_acknowledged'] and result['outcome'] == 'succeeded'
                 and result['turn']['terminal_observed']):
-            usage = self.usage_evidence.verified_turn(self.coordinator.session_id, reducer.run_id,
-                                                      self.coordinator.model.current)
+            identity = self.coordinator.session_id, reducer.run_id, self.coordinator.model.current
+            usage = (self.usage_evidence.verified_agent_turn(*identity, self._agent_usage)
+                     if self._agent_metering else self.usage_evidence.verified_turn(*identity))
             if usage is not None:
                 result['usage'] = usage
         return result

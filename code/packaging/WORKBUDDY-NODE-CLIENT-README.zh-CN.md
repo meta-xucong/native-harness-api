@@ -41,3 +41,8 @@ Windows Named Pipe 可由 `Client.cmd models --named-pipe --profile "<原路径>
 既有 task 的恢复继续使用原冻结 binding 与 journal；未知任务仍占原槽。配置说明见同目录的 MULTI-HARNESS-CONFIG.md 和 OPENAI_PROVIDER.md。来源与锁文件见 assets/harness。
 
 该 ZIP 供本机验收。包内保留各组件的许可和原始元数据，Windows sandbox 上游包标记为 `UNLICENSED`。
+## AgentServer 用量客户端
+
+发布清单的 `kind` 为 `native-harness-windows-workbuddy-agentserver-client` 时，使用固定的官方 `0.2.0-snapshot-de2aaa6c1aa9e269fdfa7f6c33b8ca1a7c4bf140` Node 运行时。`Client.cmd verify-assets` 可先核验本地资产。`models` 输出的目标使用 `workbuddy.public-node.agentserver.v1`，作为显式的新适配器绑定。旧配置继续指向原适配器和资产目录，其 journal 按原路径恢复。
+
+新适配器通过本机 Named Pipe 的同一 WorkBuddy 执行进程订阅 `AgentServer` 原始模型事件。响应模型和四类 Token 绑定到当前已接受的 ACP 轮次，缺报、冲突或订阅缺失时用量留待核对。新适配器目前为每个任务启动独立执行进程。真实 WorkBuddy 账号与计费需要单独验证。

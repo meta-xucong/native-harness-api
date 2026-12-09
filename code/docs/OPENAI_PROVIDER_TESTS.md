@@ -98,3 +98,12 @@ Windows本机执行：本云不可运行，相应60项skip，须看精确提交C
 ### 并发观察修复复审
 
 后续独立复审发现并修正源端并发占满 Bridge store 容量导致 Node 心跳退出的问题。当前测试为 1028 total（968 pass / 60 skip），Provider 25/25、真实 Bridge 23/23。确定性并发和六轮独立 JSON/SSE socket 压测已通过；完整范围、修正过程与未验证项见 [LOCAL_ACCEPTANCE](../../evidence/LOCAL_ACCEPTANCE.md)。新版精确提交 CI 需单独核验，历史运行不覆盖此改动。
+## 官方 AgentServer 模型回执隔离验证
+
+`integration/run_workbuddy_agentserver.py` 在空测试目录运行官方 Harness `0.2.0-snapshot-de2aaa6c1aa9e269fdfa7f6c33b8ca1a7c4bf140` 的公开 `AgentServer.subscribe`。使用按该包声明准备的 Node 依赖，模拟模型端点绑定 `127.0.0.1`。`--sdk-root` 包含解压后的 `package/` 及隔离 `node_modules/`，`--node` 指向本机 Node，`--product` 指向固定客户端包的 Product。夹具以虚构账号和模型工作，测试事件来自该次回环执行。
+
+设置 `PYTHONPATH=src` 后，运行 `integration/reconcile_workbuddy_agentserver.py <observations.json> <输出目录>`。按会话、轮次和模型请求 ID 交叉核对 SDK 原始事件和回环 HTTP 请求头，显式同名和晚报通过，缺报和冲突保持待核对。脚本也核对两段工具请求各自的四类 Token、同一工具调用 ID 与 SDK 原生终态。
+
+把生成的 `sdk-tool-receipts.json` 传给 `integration/run_native_provider_chain.py --client-tools --sdk-tool-receipts <回执文件>`，其余参数沿用原版 Sub2API、原版 DSH 的隔离串联。SDK 回执经测试夹具回放给 Native，分别检查任务账本、DSH 显示和两段 SSE 终止。使用原版 Sub2API 的 `RecordUsage` 及内存账户存储，按固定的虚构四档单价核对每笔扣费。
+
+改用 `--client-tools --agentserver-sdk <SDK 根目录> --agentserver-product <Product 文件>` 可以运行直接采集验收。合成账号通过官方外部 provision 创建，测试入口按 Native 的托管读回形状提供该合成身份。官方 Harness 负责两段工具会话，Native relay 和 AgentServer 观察器在执行时把回执送进 Node。首段通过新版 `ToolSearch`、`DeferExecuteTool` 完成工具提案，续接读取 DSH 回传的 `42`。标题调用属于独立会话，四笔前台模型请求 ID 和回环 HTTP ID 逐笔相等。逻辑账本和 journal 保存在测试目录。

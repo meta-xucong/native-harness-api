@@ -12,14 +12,15 @@ class Parser(argparse.ArgumentParser):
 def main(argv=None):
     root = Path(__file__).resolve().parent
     sys.path[:0] = [str(root / 'src'), str(root / 'tools')]
-    from native_harness_api.workbuddy_node_assets import CLIENT_KIND
+    from native_harness_api.workbuddy_node_assets import AGENT_ADAPTER_ID, AGENT_CLIENT_KIND, CLIENT_KIND
     parser = Parser(description='Native Harness local client. Explicit commands only. Optional prefix: --harness workbuddy|codex.')
     argv = list(sys.argv[1:] if argv is None else argv)
     manifest = root / 'CLIENT-MANIFEST.json'
     kind = json.loads(manifest.read_text(encoding='utf-8'))['kind'] if manifest.exists() else 'native-harness-windows-client'
-    if kind not in ('native-harness-windows-client', 'native-harness-windows-codex-client', CLIENT_KIND):
+    if kind not in ('native-harness-windows-client', 'native-harness-windows-codex-client', CLIENT_KIND, AGENT_CLIENT_KIND):
         parser.error('Unknown package kind')
-    node_runtime = kind == CLIENT_KIND
+    agent_runtime = kind == AGENT_CLIENT_KIND
+    node_runtime = kind in (CLIENT_KIND, AGENT_CLIENT_KIND)
     common = ('start', 'models', 'node', 'facade', 'verify-assets')
     parser.add_argument('command', choices=common + (('recover',) if node_runtime else ('login', 'preflight')))
     harness = 'codex' if kind == 'native-harness-windows-codex-client' else 'workbuddy'
@@ -43,7 +44,7 @@ def main(argv=None):
             if not supplied:
                 return 1
             remaining = ['--profile', supplied]
-        return restore(root / 'assets', remaining)
+        return restore(root / 'assets', remaining, **({'adapter_id': AGENT_ADAPTER_ID} if agent_runtime else {}))
     if args.command == 'start':
         sys.path.insert(0, str(root))
         from quick_start import main as entry
@@ -75,7 +76,8 @@ def main(argv=None):
         else:
             from public_harness_models import main as entry
         if node_runtime:
-            return entry(['--assets-root', str(root / 'assets'), *remaining], node_runtime=True)
+            return entry(['--assets-root', str(root / 'assets'), *remaining], node_runtime=True,
+                         **({'adapter_id': AGENT_ADAPTER_ID} if agent_runtime else {}))
         return entry(['--assets-root', str(root / 'assets'), *remaining])
     if args.command == 'preflight':
         if harness == 'codex': parser.error('WorkBuddy preflight is not a Codex acceptance check')
@@ -88,7 +90,8 @@ def main(argv=None):
             verify_assets(root / 'assets')
         elif node_runtime:
             from public_harness_runtime_assets import verify_node_runtime_assets
-            verify_node_runtime_assets(root / 'assets', verify_tools=True)
+            verify_node_runtime_assets(root / 'assets', verify_tools=True,
+                                       **({'adapter_id': AGENT_ADAPTER_ID} if agent_runtime else {}))
         else:
             from public_harness_runtime_assets import verify_runtime_assets
             verify_runtime_assets(root / 'assets')

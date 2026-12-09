@@ -236,6 +236,38 @@ class UsageEvidence:
         usage = {'state': 'measured', **totals, 'requests': sorted(receipts, key=lambda row: row['request_evidence_id'])}
         return usage if measured_usage(usage, model=model) else None
 
+    def verified_agent_turn(self, session, run, model, batch):
+        """Join a drained AgentServer subscription to the accepted ACP turn."""
+        if (type(batch) is not dict or set(batch) != {'sessionId', 'runId', 'terminal', 'requests'}
+                or batch['sessionId'] != session or batch['runId'] != run
+                or not _identity(session) or not _identity(run) or model not in METERED_MODELS
+                or type(batch['requests']) is not list or not 1 <= len(batch['requests']) <= MAX_USAGE_REQUESTS):
+            return None
+        terminal = self._terminal_counts(batch['terminal'])
+        acp_terminal = self._terminal.get((session, run))
+        if terminal is None or ((session, run) in self._terminal and acp_terminal is None):
+            return None
+        projected = UsageEvidence()
+        projected._terminal[session, run] = terminal
+        seen = set()
+        for row in batch['requests']:
+            if (type(row) is not dict or set(row) != {'requestId', 'responseModel', 'usage'}
+                    or not _identity(row['requestId']) or row['requestId'] in seen
+                    or row['responseModel'] != model):
+                return None
+            seen.add(row['requestId'])
+            projected.observe({'sessionId': session, 'update': {'sessionUpdate': 'usage_update', '_meta': {
+                'codebuddy.ai/requestId': run, 'codebuddy.ai/messageId': row['requestId'],
+                _RESPONSE_MODEL: row['responseModel'], 'usage': row['usage'],
+            }}})
+        usage = projected.verified_turn(session, run, model)
+        if usage is not None and acp_terminal is not None:
+            (full, output, total), caches = acp_terminal
+            if (full != usage['input_tokens'] or output != usage['output_tokens'] or total != full + output
+                    or any(value is not None and value != usage[key] for value, key in zip(caches, COUNTERS[2:]))):
+                return None
+        return usage
+
     def summary(self, root_session, root_run, *, accepted=False, terminal_observed=False):
         result = {'schema_version': 'native-metering-evidence-v1', 'state': 'unknown',
                   'coverage': 'unproven', 'billing_eligible': False, 'total_usage': None,

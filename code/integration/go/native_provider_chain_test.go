@@ -1,7 +1,7 @@
 //go:build unit
 
 // This original test is overlaid into the pinned upstream service package.
-// It exercises the real forwarder, not Sub2API auth, scheduling or billing.
+// It exercises the real forwarder and optionally bills into in-memory stubs.
 package service
 
 import (
@@ -19,6 +19,7 @@ import (
     "testing"
     "time"
 
+    "github.com/Wei-Shaw/sub2api/internal/config"
     "github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
     "github.com/gin-gonic/gin"
     "github.com/stretchr/testify/require"
@@ -90,6 +91,18 @@ func (w *fixtureStream) done() bool {
     return false
 }
 
+func nativeFixtureConfig() *config.Config {
+    cfg := &config.Config{}
+    cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+    cfg.Default.RateMultiplier = 1
+    return cfg
+}
+
+func nativeFixtureAccount() *Account {
+    return &Account{ID: 101, Name: "native-fixture", Platform: PlatformOpenAI,
+        Type: AccountTypeAPIKey, Concurrency: 1, Credentials: map[string]any{}}
+}
+
 func TestNativeWorkBuddyDSH(t *testing.T) {
     origin, node, checkout := os.Getenv("NATIVE_PROVIDER_FIXTURE_ORIGIN"), os.Getenv("NATIVE_DSH_NODE"), os.Getenv("NATIVE_DSH_CHECKOUT")
     require.True(t, strings.HasPrefix(origin, "http://127.0.0.1:"))
@@ -97,8 +110,8 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
     require.NotEmpty(t, checkout)
     gin.SetMode(gin.TestMode)
     upstream := &nativeProviderHTTP{t: t, origin: origin, workbuddy: true}
-    service := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
-    account := rawChatCompletionsTestAccount()
+    service := &OpenAIGatewayService{cfg: nativeFixtureConfig(), httpUpstream: upstream}
+    account := nativeFixtureAccount()
     account.Credentials["base_url"] = origin + "/v1"
     account.Credentials["api_key"] = "fixture-native-provider-token"
     account.Credentials["model_mapping"] = map[string]any{
@@ -151,6 +164,9 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
             require.Equal(t, want, [4]int{usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens})
             require.Equal(t, 1, strings.Count(streams[i+2].wire.String(), `"usage":`)-strings.Count(streams[i+2].wire.String(), `"usage":null`))
         }
+        if os.Getenv("NATIVE_SDK_RECEIPT_BILLING") == "1" {
+            assertSDKReceiptCharges(t, account, streams[2:4])
+        }
     } else {
         require.Len(t, upstream.seen, 3)
     }
@@ -194,13 +210,76 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
     }
 }
 
+type nativeFixtureUsageLogs struct {
+    UsageLogRepository
+    rows []*UsageLog
+}
+
+func (r *nativeFixtureUsageLogs) Create(_ context.Context, row *UsageLog) (bool, error) {
+    r.rows = append(r.rows, row)
+    return true, nil
+}
+
+type nativeFixtureDebits struct {
+    UserRepository
+    amounts []float64
+}
+
+func (r *nativeFixtureDebits) DeductBalance(_ context.Context, _ int64, amount float64) error {
+    r.amounts = append(r.amounts, amount)
+    return nil
+}
+
+func assertSDKReceiptCharges(t *testing.T, account *Account, streams []*fixtureStream) {
+    t.Helper()
+    const model = "workbuddy-deepseek-v4.1-flash"
+    groupID := int64(221)
+    inputPrice, outputPrice, readPrice, writePrice := 1e-6, 2e-6, 3e-6, 4e-6
+    logs := &nativeFixtureUsageLogs{}
+    userRepo := &nativeFixtureDebits{}
+    cfg := nativeFixtureConfig()
+    billingService := NewBillingService(cfg, nil)
+    channel := &ChannelService{}
+    cached := newEmptyChannelCache()
+    cached.pricingByGroupModel[channelModelKey{groupID: groupID, model: model}] = &ChannelModelPricing{
+        BillingMode: BillingModeToken, InputPrice: &inputPrice, OutputPrice: &outputPrice,
+        CacheReadPrice: &readPrice, CacheWritePrice: &writePrice,
+    }
+    cached.channelByGroupID[groupID] = &Channel{ID: groupID, Status: StatusActive}
+    cached.groupPlatform[groupID] = ""
+    cached.loadedAt = time.Now()
+    channel.cache.Store(cached)
+    billing := &OpenAIGatewayService{cfg: cfg, billingService: billingService,
+        resolver: NewModelPricingResolver(channel, billingService), usageLogRepo: logs,
+        userRepo: userRepo, billingCacheService: &BillingCacheService{}, deferredService: &DeferredService{}}
+    user := &User{ID: 1000}
+    key := &APIKey{ID: 1001, User: user, GroupID: &groupID, Group: &Group{ID: groupID, RateMultiplier: 1}}
+    for i, want := range [][4]int{{6, 3, 4, 2}, {10, 2, 4, 1}} {
+        result := streams[i].result
+        require.NoError(t, billing.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+            Result: result, APIKey: key, User: user, Account: account,
+            OriginalModel: model, BillingModelSource: BillingModelSourceRequested,
+        }))
+        require.Len(t, logs.rows, i+1)
+        require.Len(t, userRepo.amounts, i+1)
+        record := logs.rows[i]
+        require.Equal(t, want, [4]int{record.InputTokens, record.OutputTokens, record.CacheReadTokens, record.CacheCreationTokens})
+        amount := float64(want[0])*inputPrice + float64(want[1])*outputPrice + float64(want[2])*readPrice + float64(want[3])*writePrice
+        require.InDelta(t, amount, record.ActualCost, 1e-12)
+        require.InDelta(t, amount, userRepo.amounts[i], 1e-12)
+        t.Logf("synthetic charge leg %d: uncached=%d output=%d cache_read=%d cache_write=%d deducted=$%.6f",
+            i+1, want[0], want[1], want[2], want[3], userRepo.amounts[i])
+    }
+    require.NotEqual(t, logs.rows[0].RequestID, logs.rows[1].RequestID)
+}
+
 func TestNativeProviderChain(t *testing.T) {
     origin := os.Getenv("NATIVE_PROVIDER_FIXTURE_ORIGIN")
     require.True(t, strings.HasPrefix(origin, "http://127.0.0.1:"), "run through run_native_provider_chain.py")
     gin.SetMode(gin.TestMode)
     upstream := &nativeProviderHTTP{t:t, origin:origin}
-    svc := &OpenAIGatewayService{cfg:rawChatCompletionsTestConfig(), httpUpstream:upstream}
-    account := rawChatCompletionsTestAccount()
+    svc := &OpenAIGatewayService{cfg:nativeFixtureConfig(), httpUpstream:upstream}
+    account := nativeFixtureAccount()
     account.Credentials["base_url"] = origin+"/v1"
     account.Credentials["api_key"] = "fixture-native-provider-token"
     account.Credentials["model_mapping"] = map[string]any{"fixture-public":"synthetic-basic"}
