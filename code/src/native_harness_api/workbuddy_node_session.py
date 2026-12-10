@@ -7,6 +7,9 @@ from .public_sfe_owned_session import PublicSfeOwnedSession
 from .stage_timing import begin_stage, end_stage, record_stage
 
 
+_DISALLOWED_TOOLS = 'codebuddy.ai/disallowedTools'
+
+
 class WorkBuddyNodeSession(PublicSfeSession):
     RETAIN_LATE_SESSION_FOR_CLOSE = True
     _BOOTSTRAP_REQUESTS = ('initialize', 'product/read', 'account/read', 'auth/status')
@@ -64,12 +67,17 @@ class WorkBuddyNodeSession(PublicSfeSession):
         self._agent_metering = False
         self._agent_usage = None
         self._agent_usage_received = False
+        self._session_tool_denial_supported = False
 
     def _request(self, method, params, inner=None):
         if method in self._SETUP_REQUESTS:
             self._last_setup_step = method
         if method == 'session/new':
             self._session_new_intent_issued = True
+            if self.mcp_handoff is not None and self._session_tool_denial_supported:
+                # A downstream terminal request must use the client's MCP tool,
+                # never the WorkBuddy host's own shell.
+                params = {**params, '_meta': {_DISALLOWED_TOOLS: ['Bash']}}
         frame = super()._request(method, params, inner)
         if method in self._BOOTSTRAP_REQUESTS:
             # The next bootstrap request is constructed only after the prior
@@ -99,6 +107,10 @@ class WorkBuddyNodeSession(PublicSfeSession):
 
     def _after_initialize(self, result):
         self._agent_metering = (result.get('_meta') or {}).get('native-harness/agent-metering') == 'v1'
+        setup = result['capabilities']
+        for key in ('agent', 'session', '_meta'):
+            setup = setup.get(key) if isinstance(setup, dict) else None
+        self._session_tool_denial_supported = isinstance(setup, dict) and setup.get(_DISALLOWED_TOOLS) == {}
         if self._trace_pipe:
             timing = (result.get('_meta') or {}).get('native-harness/named-pipe-timing')
             if type(timing) is dict:

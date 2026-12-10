@@ -133,6 +133,8 @@ def main():
                         if live:
                             sdk_observations.append(seen)
                             batch = engine.protocol._agent_usage
+                            turn_calls = [call for call in seen if call['stage'] != 'title']
+                            assert turn_calls and all('Bash' not in call['functions'] for call in turn_calls)
                             assert result['cleanup_confirmed']
                             if result['session'].get('usage', {}).get('state') == 'measured':
                                 assert batch is not None
