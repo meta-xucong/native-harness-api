@@ -93,7 +93,7 @@ def agentserver_fixture(args, workspace, mcp_handoff, messages, env):
         finally:
             server.shutdown()
             thread.join()
-            with (sdk / 'fixture-mcp-diagnostics.txt').open('a', encoding='utf-8') as output:
+            with (workspace / 'fixture-mcp-diagnostics.txt').open('a', encoding='utf-8') as output:
                 for log in (workspace / 'codebuddy_config_dir' / 'logs').rglob('*.log'):
                     for line in log.read_text(encoding='utf-8', errors='replace').splitlines():
                         if any(name in line for name in ('ToolSearch-Diag', 'native_client_', 'Executor')):

@@ -48,7 +48,7 @@ try {
     endpoint: host, input: process.stdin, send: frame => {
       if (Number.isInteger(frame.id) && frame.id < 8 || frame.method === 'session/request_permission' ||
           ['tool_call', 'tool_call_update'].includes(frame.params?.update?.sessionUpdate)) {
-        appendFileSync(join(sdk, 'fixture-initialize.jsonl'), JSON.stringify(frame) + '\n');
+        appendFileSync(join(process.cwd(), 'fixture-initialize.jsonl'), JSON.stringify(frame) + '\n');
       }
       process.stdout.write(JSON.stringify(frame) + '\n');
     },

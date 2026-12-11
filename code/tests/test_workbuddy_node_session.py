@@ -67,7 +67,7 @@ class WorkBuddyNodeSessionTests(unittest.TestCase):
         self.assertTrue(peer.ready)
         self.assertEqual(peer.restored_digest, account_identity_digest(identity()['account']))
 
-    def test_builtin_bash_is_denied_only_for_client_tools_on_supporting_sessions(self):
+    def test_builtin_shells_are_denied_only_for_client_tools_on_supporting_sessions(self):
         key = 'codebuddy.ai/disallowedTools'
         for handoff_enabled, advertised in ((True, True), (True, False), (False, True)):
             with self.subTest(handoff=handoff_enabled, advertised=advertised):
@@ -85,7 +85,7 @@ class WorkBuddyNodeSessionTests(unittest.TestCase):
                 new, = unpack(peer.new_session('/synthetic/empty'))
                 self.assertEqual(new['params']['mcpServers'], servers if handoff_enabled else [])
                 if handoff_enabled and advertised:
-                    self.assertEqual(new['params']['_meta'], {key: ['Bash']})
+                    self.assertEqual(new['params']['_meta'], {key: ['Bash', 'PowerShell']})
                 else:
                     self.assertNotIn('_meta', new['params'])
 

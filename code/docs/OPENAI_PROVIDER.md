@@ -71,7 +71,7 @@ Facade 只监听 `127.0.0.1:8790`。用 [Native 反代片段](../deploy/native-h
 
 ### WorkBuddy 客户端工具回合
 
-在 SDK 广告支持 `codebuddy.ai/disallowedTools` 时，Native 对接收客户端工具的 WorkBuddy 会话禁用内置 `Bash`。DSH 通过原会话的 MCP 目录提供和执行工具。普通 WorkBuddy 会话沿用原生设置，工具授权仍核对同一会话、轮次、调用 ID 和参数。
+在 SDK 声明支持 `codebuddy.ai/disallowedTools` 时，Native 对接收客户端工具的 WorkBuddy 会话禁用内置 `Bash` 和 `PowerShell`。DSH 通过原会话的 MCP 目录提供和执行工具。普通 WorkBuddy 会话沿用原生设置，工具授权仍核对同一会话、轮次、调用 ID 和参数。
 
 Native 通过 WorkBuddy 官方 ACP 的 `session/new.mcpServers` 挂接本机临时 MCP 服务。它公布本轮 DSH 的函数和参数 schema。WorkBuddy 的 `tools/call` 只登记提案并返回交接回执。原生轮次结束、会话关闭、进程清理和账本写入得到确认后，Provider 才返回带稳定 ID 的 `tool_calls`，由 DSH 执行工具。带工具目录的 SSE 将正文保留到终态，防止把 WorkBuddy 的内部交接回执当成用户答案。 [ACP 会话与 MCP](https://agentclientprotocol.com/protocol/v1/session-setup) · [MCP 工具协议](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
 

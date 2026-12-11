@@ -23,6 +23,15 @@ from .workbuddy_token_usage import METERED_MODELS, measured_usage
 PENDING = {'outcome': 'pending', 'liveness': 'unknown', 'code': 'EXECUTION_UNCERTAIN'}
 
 
+class WorkBuddyAssetRejected(RuntimeError):
+    """Raised by the WorkBuddy verifier before any per-task native launch."""
+
+    def __init__(self, error):
+        self.code = ('NODE_RUNTIME_TREE_MISMATCH' if error.args == ('NODE_RUNTIME_TREE_MISMATCH',)
+                     else 'ASSET_VERIFICATION_FAILED')
+        super().__init__(self.code)
+
+
 def _owned_cleanup_confirmed(value):
     cleanup = value.get('cleanup')
     return (value.get('cleanup_confirmed') is True and value.get('natural_exit_zero') is True
@@ -214,6 +223,11 @@ class DurableNativeAdapter:
             if type(session) is dict:
                 diagnostic = safe_failed_frame(session.get('first_failed_frame'))
             result = projector(evidence, model)
+        except WorkBuddyAssetRejected as error:
+            # The invocation stopped inside asset verification and released its
+            # profile lock. No session, prompt or owned process was created.
+            diagnostic = {'kind': 'asset_verification_failed', 'code': error.code}
+            result = pre_prompt_abort_result(False)
         except Exception:
             result = dict(PENDING)
         if pump is not None:

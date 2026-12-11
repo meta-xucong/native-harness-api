@@ -77,7 +77,7 @@ class WorkBuddyNodeSession(PublicSfeSession):
             if self.mcp_handoff is not None and self._session_tool_denial_supported:
                 # A downstream terminal request must use the client's MCP tool,
                 # never the WorkBuddy host's own shell.
-                params = {**params, '_meta': {_DISALLOWED_TOOLS: ['Bash']}}
+                params = {**params, '_meta': {_DISALLOWED_TOOLS: ['Bash', 'PowerShell']}}
         frame = super()._request(method, params, inner)
         if method in self._BOOTSTRAP_REQUESTS:
             # The next bootstrap request is constructed only after the prior
