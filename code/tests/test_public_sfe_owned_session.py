@@ -89,6 +89,14 @@ class PublicSfeOwnedTests(unittest.TestCase):
         with self.assertRaises(ValueError): engine.run([], None, {}, workspace='', model_id='', prompt='', expected_account_digest=digest())
         self.assertEqual(transport.starts, 1)
 
+    def test_node_sends_large_utf8_prompt_through_child_pipe_once(self):
+        result, _, transport = self.run_mode(
+            'large_prompt', engine_class=WorkBuddyNodeOwnedSession, prompt='中文😀"' * 65000)
+        self.assertEqual(result['outcome'], 'succeeded', result)
+        self.assertTrue(result['session']['turn']['insert_acknowledged'])
+        self.assertTrue(result['cleanup_confirmed'])
+        self.assertEqual(transport.starts, 1)
+
     def test_workbuddy_timing_identifies_session_setup_without_leaking_content(self):
         log = StringIO()
         with redirect_stderr(log), trace_task('local-task', enabled=True):

@@ -67,7 +67,8 @@ class SessionCoordinator:
     native readiness/authorization, and retain process ownership independently.
     """
     def __init__(self, *, deadline, clock=time.monotonic, on_event=None,
-                 reducer_max_events=256, reducer_max_bytes=262144, client_tools=False):
+                 reducer_max_events=256, reducer_max_bytes=262144, client_tools=False,
+                 prompt_max_chars=131072, prompt_max_frame_bytes=262144):
         check(type(deadline) in (int, float) and math.isfinite(deadline))
         check(callable(clock))
         check(on_event is None or callable(on_event))
@@ -76,6 +77,8 @@ class SessionCoordinator:
         self._reducer_max_events, self._reducer_max_bytes = reducer_max_events, reducer_max_bytes
         self._on_event = on_event
         self._client_tools = client_tools
+        self._prompt_max_chars = prompt_max_chars
+        self._prompt_max_frame_bytes = prompt_max_frame_bytes
         self.deadline, self.clock = deadline, clock
         self.phase = 'new'
         self.session_id = None
@@ -126,7 +129,8 @@ class SessionCoordinator:
         number = self._next_id
         self._next_id += 1
         self._pending[number] = method
-        return {'id': number, 'method': method, 'params': snapshot(params)[0]}
+        maximum = self._prompt_max_frame_bytes if method == 'session/prompt' else 262144
+        return {'id': number, 'method': method, 'params': snapshot(params, maximum)[0]}
 
     def new_session(self, cwd, mcp_servers=()):
         try:
@@ -155,7 +159,7 @@ class SessionCoordinator:
         try:
             check(self.tick() and self.phase == 'selected' and self.model.confirmed
                   and not self.prompt_intent_issued and not self._close_issued)
-            value = text(value, 131072)
+            value = text(value, self._prompt_max_chars)
             check(value.strip() != '')
             # Bind the reducer before emitting the command: native events may
             # arrive before the insertion-acknowledgement RPC response.

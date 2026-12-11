@@ -67,6 +67,28 @@ class WorkBuddyNodeSessionTests(unittest.TestCase):
         self.assertTrue(peer.ready)
         self.assertEqual(peer.restored_digest, account_identity_digest(identity()['account']))
 
+    def test_builtin_shells_are_denied_only_for_client_tools_on_supporting_sessions(self):
+        key = 'codebuddy.ai/disallowedTools'
+        for handoff_enabled, advertised in ((True, True), (True, False), (False, True)):
+            with self.subTest(handoff=handoff_enabled, advertised=advertised):
+                servers = [{'name': 'native_client_fixture', 'type': 'http', 'url': 'http://127.0.0.1:1/mcp'}]
+                handoff = SimpleNamespace(servers=lambda: servers) if handoff_enabled else None
+                peer = WorkBuddyNodeSession(deadline=100, clock=lambda: 0,
+                                            expected_account_digest=None, capture_account=True,
+                                            product_version='5.11.3', mcp_handoff=handoff)
+                caps = {'agent': {'session': {'_meta': {key: {}}}}} if advertised else {}
+                _, read_product = unpack(response(peer, unpack(peer.start())[0],
+                                                  dict(initialize(), capabilities=caps)))
+                read_account, = unpack(response(peer, read_product, self.workbuddy_product()))
+                status, = unpack(response(peer, read_account, identity()))
+                response(peer, status, {'authenticated': True})
+                new, = unpack(peer.new_session('/synthetic/empty'))
+                self.assertEqual(new['params']['mcpServers'], servers if handoff_enabled else [])
+                if handoff_enabled and advertised:
+                    self.assertEqual(new['params']['_meta'], {key: ['Bash', 'PowerShell']})
+                else:
+                    self.assertNotIn('_meta', new['params'])
+
     def test_named_pipe_initialize_traces_only_validated_durations(self):
         for trace_pipe, sdk_ms in ((False, 150.125), (True, 150.125), (True, True), (True, -1)):
             with self.subTest(trace_pipe=trace_pipe, sdk_ms=sdk_ms):

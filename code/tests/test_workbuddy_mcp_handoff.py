@@ -193,7 +193,7 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.call(2)['isError'])
 
     def test_permission_requires_native_tool_identity_scope_and_temporary_option(self):
-        for scenario in ('missing', 'outside', 'changed_args', 'other_call', 'other_run', 'subagent', 'sandbox',
+        for scenario in ('missing', 'outside', 'Bash', 'PowerShell', 'changed_args', 'other_call', 'other_run', 'subagent', 'sandbox',
                          'always_only', 'duplicate_id', 'unlisted', 'completed', 'incomplete', 'early'):
             with self.subTest(scenario=scenario):
                 self.setUp()
@@ -203,6 +203,8 @@ class HandoffTests(unittest.TestCase):
                 tool = params['subject']['toolCall']
                 if scenario == 'outside':
                     update['_meta']['codebuddy.ai/toolName'] = 'mcp__external_server__fixture'
+                if scenario in ('Bash', 'PowerShell'):
+                    update['_meta']['codebuddy.ai/toolName'] = scenario
                 if scenario == 'changed_args':
                     tool['rawInput']['a'] = 3
                 if scenario == 'other_call':
@@ -237,6 +239,8 @@ class HandoffTests(unittest.TestCase):
                 diagnostic = protocol.evidence()['first_failed_frame']
                 self.assertEqual(diagnostic['kind'], 'tool_permission_denied')
                 self.assertEqual(set(diagnostic), {'kind', 'method', 'permission_reason'})
+                if scenario in ('Bash', 'PowerShell'):
+                    self.assertEqual(diagnostic['permission_reason'], 'outside_tool_scope')
                 if scenario == 'early':
                     response(protocol, prompt, {'messageId': 'input', '_meta': {REQUEST_ID: 'run'}})
                 if scenario == 'missing':

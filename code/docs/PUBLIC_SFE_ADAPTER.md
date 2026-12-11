@@ -14,6 +14,8 @@ WorkBuddy 对应请求的 JSON-RPC 错误记为 `rpc_error`。`$/cancel_request`
 
 WorkBuddy Node 的发送前终止单独保存为 `PRE_PROMPT_ABORTED`。同一次已授权调用必须确认尚无 prompt 意图、未构造 turn、原程序自然零退出、受监督进程及 IO 已清理。还要确认没有发出建会话意图，或已收到对应会话的关闭回执。仅有空 session ID 时仍可能丢失建会话回执。完整结果随原 task/grant 意图行写入 SQLite，Node 沿既有回执与 ACK 流程恢复。旧 `pending` 记录及独立诊断日志保持原样。
 
+固定资产校验在工作目录、执行标记及进程创建前失败时，持锁调用先关闭 profile，再按同一授权保存 `PRE_PROMPT_ABORTED`。本机授权诊断记录 `asset_verification_failed` 与固定原因码。profile 关闭异常时，结果保留为未知。已有未知记录继续从原授权的持久证据恢复。
+
 `session/new` 超时后，WorkBuddy Node 在原清理时限内给同一连接上的匹配回执留出一部分时间。迟到回执只用于取回会话 ID 并发送一次 `session/close`。只有关闭回执和受管进程清理全部确认时才提交发送前终止。任务保留超时结果，后续不进行模型选择或提示词发送。
 
 `tools/public_harness_runtime_assets.verify_runtime_assets(assets_root)` 仅只读检查完整固定资产树及具体执行文件、Product 的哈希。布局：

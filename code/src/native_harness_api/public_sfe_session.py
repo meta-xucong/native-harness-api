@@ -16,6 +16,7 @@ from .beta15_reducer import ContractError, REQUEST_ID, ROOT_ID, SUBAGENT, check,
 from .beta15_session import FrameDecodeError, SessionCoordinator, decode_frame
 from .beta16_events import Beta16EventProjector, ProjectionError
 from .usage_evidence import UsageEvidence
+from .workbuddy_chat import MAX_WORKBUDDY_PROMPT_FRAME_BYTES, MAX_WORKBUDDY_REQUEST_BYTES
 from .workbuddy_tool_contract import same_arguments, valid_arguments
 
 
@@ -198,7 +199,9 @@ class PublicSfeSession:
         self.mcp_handoff = mcp_handoff
         self.coordinator = SessionCoordinator(deadline=deadline, clock=clock, on_event=on_event,
                                               reducer_max_events=max_frames, reducer_max_bytes=max_bytes,
-                                              client_tools=mcp_handoff is not None)
+                                              client_tools=mcp_handoff is not None,
+                                              prompt_max_chars=MAX_WORKBUDDY_REQUEST_BYTES,
+                                              prompt_max_frame_bytes=MAX_WORKBUDDY_PROMPT_FRAME_BYTES)
         self.projector = Beta16EventProjector(max_events=max_frames, max_bytes=max_bytes)
         self.usage_evidence = UsageEvidence(max_events=max_frames)
         self.max_frames, self.max_bytes = max_frames, max_bytes
@@ -240,8 +243,9 @@ class PublicSfeSession:
     def _emit(self, v):
         self.frames_sent += 1
         check(self.frames_sent <= 32)
-        raw = json.dumps(v, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode() + b'\n'
-        check(len(raw) <= 262144)
+        is_prompt = v.get('method') == 'session/prompt'
+        raw = json.dumps(v, ensure_ascii=not is_prompt, allow_nan=False, separators=(',', ':')).encode() + b'\n'
+        check(len(raw) <= (MAX_WORKBUDDY_PROMPT_FRAME_BYTES if is_prompt else 262144))
         return raw
 
     def _request(self, method, params, inner=None):

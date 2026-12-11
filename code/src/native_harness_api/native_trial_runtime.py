@@ -17,7 +17,7 @@ from .bridge_client import BridgeClient, NodeClient
 from .facade import Facade, Service
 from .node import Journal, NodePolicy, Runner
 from . import public_sfe_owned_session, supervised_acp_transport, workbuddy_node_session
-from .public_sfe_adapter import PublicSfeAdapter
+from .public_sfe_adapter import PublicSfeAdapter, WorkBuddyAssetRejected
 from .stage_timing import timed_stage, trace_enabled
 from .workbuddy_node_assets import PIPE_ADAPTER_ID
 from .workbuddy_chat import workbuddy_output_environment
@@ -124,7 +124,7 @@ class NativeTrialConfig(RuntimeConfig):
             raise ValueError('One bound user prompt required')
         with timed_stage('workbuddy.load_runtime'):
             verify_assets, _, open_profile = _tools()
-            from public_harness_runtime_assets import verify_node_runtime_assets, workbuddy_command
+            from public_harness_runtime_assets import AssetError, verify_node_runtime_assets, workbuddy_command
         with timed_stage('workbuddy.profile_open'):
             profile = open_profile(self.profile_root)
         begun = False
@@ -144,8 +144,13 @@ class NativeTrialConfig(RuntimeConfig):
             if self.expected_account_fingerprint is not None and profile.expected_account_digest != self.expected_account_fingerprint:
                 raise ValueError('Frozen account confirmation mismatch')
             with timed_stage('workbuddy.verify_assets'):
-                assets = (verify_node_runtime_assets(self.assets_root, adapter_id=self.workbuddy_node_adapter)
-                          if self.workbuddy_node_adapter else verify_assets(self.assets_root))
+                if self.workbuddy_node_adapter:
+                    try:
+                        assets = verify_node_runtime_assets(self.assets_root, adapter_id=self.workbuddy_node_adapter)
+                    except (AssetError, OSError) as error:
+                        raise WorkBuddyAssetRejected(error) from None
+                else:
+                    assets = verify_assets(self.assets_root)
             expected_account = profile.expected_account_digest
             workspace = profile.root / 'workspace' / ('request-' + uuid.uuid4().hex)
             with timed_stage('workbuddy.workspace_create'):

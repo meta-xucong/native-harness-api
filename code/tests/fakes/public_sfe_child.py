@@ -86,7 +86,7 @@ def tool_terminal(*, answered):
            outputTokens=output, totalTokens=full+output, cachedReadTokens=read, cachedWriteTokens=write))
 
 
-for line in sys.stdin:
+for line in sys.stdin.buffer:
     request = json.loads(line)
     method = request.get('method')
     if MODE == 'node_client_tool' and method is None and request.get('id') == fixture_approval_id:
@@ -145,6 +145,9 @@ for line in sys.stdin:
         if prompt_seen:
             raise RuntimeError('DUPLICATE_PROMPT')
         prompt_seen = True
+        if MODE == 'large_prompt' and request['params']['prompt'] != [
+                {'type': 'text', 'text': '中文😀"' * 65000}]:
+            raise RuntimeError('LARGE_PROMPT_CHANGED')
         if MODE in FRAME_ERRORS:
             sys.stdout.buffer.write(FRAME_ERRORS[MODE] + b'\n')
             sys.stdout.buffer.flush()

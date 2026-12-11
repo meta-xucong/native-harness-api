@@ -1,5 +1,9 @@
 # 普通 Provider 回归
 
+## WorkBuddy 历史请求的账本大小边界
+
+使用包含系统说明、多轮中文历史、工具定义和 `max_completion_tokens` 的合成请求复现实际 Provider 归一化。接近 768 KiB 的请求经回环 HTTP 建单，Node 和原幂等键都能回读。直接提交恰好 768 KiB 的规范化请求通过，超出 1 字节返回 HTTP 413 `BODY_TOO_LARGE`，零建单。Windows 子进程通过一条 UTF-8 ACP 帧收到原始中文、emoji 和引号，原生确认和清理继续生效。固定版官方 SDK 的命名管道另与合成处理器做字节及摘要对照。
+
 ## 2026-12-09 WorkBuddy MCP 工具回合
 
 字段级实机证据确认，WorkBuddy 先通过 `ToolSearch` 发现工具，再以 `DeferExecuteTool` 发布 `{toolName, params}` 快照。同一原生调用 ID 的权限请求只带 `params` 内容。离线正向夹具回放该封装，负向用例覆盖参数变化、未登记的 MCP 服务、本机内置工具、额外封装字段和同形异名工具。

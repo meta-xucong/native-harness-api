@@ -60,6 +60,22 @@ class NativeRuntimeTests(unittest.TestCase):
  def test_prompt_gate(self):
   with self.assertRaises(ValueError):self.config.invoke(model_id='other',messages=[{'role':'user','content':'hi'}])
   with self.assertRaises(ValueError):self.config.invoke(model_id='model',messages=[{'role':'assistant','content':'hi'}])
+
+ def test_asset_rejection_with_unconfirmed_profile_close_is_not_a_prelaunch_receipt(self):
+  from dataclasses import replace
+  from native_harness_api.workbuddy_node_assets import AGENT_ADAPTER_ID
+  from public_harness_runtime_assets import AssetError
+
+  config = replace(self.config, workbuddy_node_adapter=AGENT_ADAPTER_ID)
+  with patch('native_harness_api.native_trial_runtime._tools', self.tools), \
+       patch('public_harness_runtime_assets.verify_node_runtime_assets',
+             side_effect=AssetError('NODE_RUNTIME_TREE_MISMATCH')), \
+       patch.object(self.profile, 'close', side_effect=OSError('fixture close failure')), \
+       patch('native_harness_api.workbuddy_node_session.WorkBuddyNodeOwnedSession') as engine:
+   with self.assertRaisesRegex(OSError, 'fixture close failure'):
+    config.invoke(model_id='model', messages=[{'role': 'user', 'content': 'fixture'}])
+  engine.assert_not_called()
+
  def test_runner_constructs_no_inference(self):
   with patch('native_harness_api.native_trial_runtime._tools',self.tools):
    self.profile.state='unknown_retained';r=self.config.runner({'NATIVE_BRIDGE_NODE_TOKEN':'n'*32})
