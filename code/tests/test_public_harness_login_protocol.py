@@ -34,6 +34,23 @@ def url_request(number=80):
 
 
 class LoginTests(unittest.TestCase):
+    def test_verified_node_product_version_is_used_for_reads_and_updates(self):
+        initialization = dict(protocolVersion=1, serverInfo=dict(name='@genie/agent-harness', version='synthetic'),
+                              capabilities={}, authMethods=CATALOG)
+        updated = dict(product(), productVersion='5.11.3')
+        protocol = LoginProtocol(product_version='5.11.3')
+        protocol.start()
+        protocol.receive(reply(1, initialization))
+        protocol.receive(reply(2, updated))
+        protocol.receive(reply(3, account()))
+        protocol.receive(reply(4, {'authenticated': False}))
+        self.assertEqual(protocol.next_action, 'confirm_login_intent')
+        protocol.intent(True)
+        protocol.receive(notify('product/updated', updated))
+        self.assertFalse(protocol.done)
+        protocol.receive(notify('product/updated', product()))
+        self.assertEqual(protocol.summary()['failure_code'], 'product_changed')
+
     def baseline(self, existing=False):
         p=LoginProtocol();p.start()
         p.receive(reply(1,dict(protocolVersion=1,serverInfo=dict(name='@genie/agent-harness',version='synthetic'),capabilities={},authMethods=CATALOG)))

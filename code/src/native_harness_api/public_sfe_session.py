@@ -24,7 +24,7 @@ _FRAME_KINDS = ('invalid_frame', 'invalid_utf8', 'invalid_json', 'invalid_frame_
                 'invalid_response', 'unknown_response', 'invalid_request',
                 'invalid_notification', 'rpc_error', 'prompt_ack_missing_fields', 'interaction_refused',
                 'tool_permission_denied', 'evidence_changed', 'frame_limit')
-_FRAME_METHODS = ('initialize', 'product/read', 'account/read', 'auth/status', 'session/new',
+_FRAME_METHODS = ('initialize', 'product/read', 'account/read', 'auth/status', 'auth/logout', 'session/new',
                   'session/set_config_option', 'session/prompt', 'session/close', 'session/update',
                   'elicitation/create', 'session/request_permission', 'account/updated',
                   'product/updated', 'mcpServer/startupStatus/updated', '$/cancel_request')
@@ -373,11 +373,12 @@ class PublicSfeSession:
                 self._check_account(r)
                 self._account = True
                 return (self._request('auth/status', {}),)
-            check(method == 'auth/status' and keys(r, ('authenticated',), ('message', '_meta')) and meta(r)
+            if method != 'auth/status':
+                return self._other_bootstrap_response(method, r)
+            check(keys(r, ('authenticated',), ('message', '_meta')) and meta(r)
                   and type(r['authenticated']) is bool and (r.get('message') is None or type(r['message']) is str))
             self._check_auth_status(r['authenticated'])
-            self._ready = True
-            return ()
+            return self._after_auth_status()
         except FrameDecodeError as failure:
             return self._fail_frame(failure.kind)
         except (ContractError, ProjectionError, ValueError, TypeError, OverflowError, RecursionError):
@@ -385,6 +386,13 @@ class PublicSfeSession:
                 return self._fail_frame(kind, method, update_stage='envelope',
                                         update_type=_session_update_type(v.get('params')))
             return self._fail_frame(kind, method)
+
+    def _after_auth_status(self):
+        self._ready = True
+        return ()
+
+    def _other_bootstrap_response(self, method, result):
+        check(False)
 
     def _incoming(self, v):
         if v['method'] == '$/cancel_request':

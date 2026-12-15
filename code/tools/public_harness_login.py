@@ -142,14 +142,14 @@ class WindowsTTY:
         return None
 
 
-def supervise(assets, profile, ui, *, timeout=600, cancel_grace=10, cleanup_timeout=10,
+def supervise(assets, profile, ui, *, command=None, timeout=600, cancel_grace=10, cleanup_timeout=10,
               reconcile_timeout=30, reconcile_interval=2,
               job_class=OwnedWindowsJob):
     """Injected collaborators are test-only Python APIs, never CLI bypass options."""
     for value, maximum in ((timeout, 600), (cancel_grace, 30), (cleanup_timeout, 15),
                            (reconcile_timeout, 30), (reconcile_interval, 2)):
         require(type(value) in (int, float) and math.isfinite(value) and 0 < value <= maximum)
-    protocol = LoginProtocol()
+    protocol = LoginProtocol(product_version=assets['product_version']) if command is not None else LoginProtocol()
     result = dict(schema_version=1, success=False, failure_code='none', stdin_bytes=0,
                   stdout_bytes=0, stderr_bytes=0, stdin_closed=False, natural_exit_zero=False,
                   natural_job_empty=False, host_exited=False, owned_job_empty=False,
@@ -230,9 +230,12 @@ def supervise(assets, profile, ui, *, timeout=600, cancel_grace=10, cleanup_time
 
     try:
         require(profile.state == 'fresh' and profile.verify() is True)
-        env = profile.environment(assets['host_node'])
-        command = [str(assets['executable']), '--stdio', '--strict-mcp-config',
-                   '--product-config', str(assets['product_config'])]
+        if command is None:
+            env = profile.environment(assets['host_node'])
+            command = [str(assets['executable']), '--stdio', '--strict-mcp-config',
+                       '--product-config', str(assets['product_config'])]
+        else:
+            env = profile.environment(assets['host_node'], node_runtime=True)
         # Durable intent precedes even the first native process attempt.
         profile.record('login_started')
         deadline = time.monotonic() + timeout
@@ -266,7 +269,8 @@ def supervise(assets, profile, ui, *, timeout=600, cancel_grace=10, cleanup_time
                     protocol.closed(); close_input()
             if protocol.summary()['login_error_code'] is not None and reconcile_deadline is None:
                 reconcile_deadline = min(deadline, time.monotonic() + reconcile_timeout)
-                print('Native login returned an error. Waiting briefly for this same sign-in to settle; no login retry is sent.', flush=True)
+                if isinstance(ui, WindowsTTY):
+                    print('Native login returned an error. Waiting briefly for this same sign-in to settle; no login retry is sent.', flush=True)
             if (reconcile_deadline is not None and not protocol.done
                     and protocol.state != 'awaiting_identity' and cancel_deadline is None):
                 if time.monotonic() >= reconcile_deadline:
@@ -277,6 +281,13 @@ def supervise(assets, profile, ui, *, timeout=600, cancel_grace=10, cleanup_time
                     elif time.monotonic() >= next_reconcile:
                         effects(protocol.reconcile()); next_reconcile = None
             action = protocol.next_action
+            if getattr(ui, 'cancel_requested', False) and not protocol.done and cancel_deadline is None:
+                if protocol.login_sent:
+                    effects(protocol.cancel())
+                else:
+                    protocol.closed()
+                cancel_deadline = now + cancel_grace
+                action = protocol.next_action
             if action != current_action:
                 ui.abandon(); current_action = None
             if action.startswith('confirm_') and cancel_deadline is None:

@@ -13,6 +13,10 @@ namespace NativeDesktop
         private readonly string state;
         private readonly double? observedAt, expiresAt;
         public readonly double? LastVerifiedAt;
+        public bool Controls, ActionsAvailable, NodeProfileSelected;
+        public string SelectedProfile;
+        public object[] Profiles = new object[0];
+        public Dictionary<string, object> Operation = new Dictionary<string, object>();
 
         private WorkBuddyAccount(string state, double? observedAt = null, double? expiresAt = null, double? lastVerifiedAt = null)
         {
@@ -27,12 +31,19 @@ namespace NativeDesktop
         public static WorkBuddyAccount FromResponse(Dictionary<string, object> value)
         {
             return new WorkBuddyAccount(Json.Text(value, "status"), Json.Epoch(value, "observed_at"),
-                Json.Epoch(value, "expires_at"), Json.Epoch(value, "last_verified_at"));
+                Json.Epoch(value, "expires_at"), Json.Epoch(value, "last_verified_at")) {
+                Controls = Json.True(value, "account_controls"),
+                ActionsAvailable = Json.True(value, "account_actions_available"),
+                NodeProfileSelected = !value.ContainsKey("node_profile_selected") || Json.True(value, "node_profile_selected"),
+                SelectedProfile = Json.Text(value, "selected_profile"),
+                Profiles = Json.Rows(value, "profiles"),
+                Operation = Json.Object(Json.Get(value, "account_operation")),
+            };
         }
 
         public WorkBuddyAccount Disconnected()
         {
-            return new WorkBuddyAccount("unavailable", lastVerifiedAt: LastVerifiedAt);
+            return new WorkBuddyAccount("unavailable", lastVerifiedAt: LastVerifiedAt) { Controls = Controls };
         }
 
         private string Current
@@ -69,7 +80,9 @@ namespace NativeDesktop
             {
                 switch (Current)
                 {
-                    case "signed_in": return "WorkBuddy 已确认本机账号与节点绑定一致。";
+                    case "signed_in": return Controls && !NodeProfileSelected
+                        ? "此账号已登录，尚未绑定到接单节点。"
+                        : "WorkBuddy 已确认本机账号与节点绑定一致。";
                     case "signed_out": return "WorkBuddy 当前未读到登录账号。";
                     case "different_account": return "WorkBuddy 当前账号与节点绑定不同。";
                     case "checking": return "正在向 WorkBuddy 查询本机账号。";
@@ -186,6 +199,9 @@ namespace NativeDesktop
     {
         private WorkBuddyAccount workBuddyAccount = WorkBuddyAccount.Reading;
         private Button workBuddySummary;
+        private Button workBuddyLogin, workBuddyLogout, workBuddySwitch, workBuddyCancel;
+        private string workBuddyOperationId;
+        private bool workBuddyChanging;
         private Label workBuddyState, workBuddyDetail, workBuddyVerified;
         private Label dispatchState, dispatchDetail, dispatchHeartbeat;
         private ReceiptPulse accountPulse, nodePulse;
@@ -206,14 +222,36 @@ namespace NativeDesktop
 
         private Control WorkBuddyPage()
         {
-            var page = Column(184, -1);
+            var page = Column(231, -1);
             var pair = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1,
                 BackColor = Color.Transparent, Margin = Padding.Empty };
             pair.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             pair.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             pair.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false,
+                BackColor = Color.Transparent, Margin = Padding.Empty, Padding = Padding.Empty };
+            workBuddyLogin = AccountButton("登录", "workbuddy-sign-in", 66);
+            workBuddyLogout = AccountButton("退出", "workbuddy-sign-out", 66);
+            workBuddySwitch = AccountButton("切换账号", "workbuddy-switch-account", 94);
+            workBuddyCancel = AccountButton("取消登录", "workbuddy-cancel-sign-in", 94);
+            workBuddyLogin.Click += async delegate {
+                if (MessageBox.Show(this, "将打开 WorkBuddy 官方认证页面，并为这次登录保留独立的本机账号资料。", "登录 WorkBuddy",
+                    MessageBoxButtons.OKCancel, MessageBoxIcon.Information) == DialogResult.OK)
+                    await ChangeWorkBuddy("login", null);
+            };
+            workBuddyLogout.Click += async delegate {
+                if (MessageBox.Show(this, "退出当前 WorkBuddy 账号？本机资料与过往任务记录会保留。", "退出 WorkBuddy",
+                    MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
+                    await ChangeWorkBuddy("logout", null);
+            };
+            workBuddySwitch.Click += async delegate {
+                string profile = ChooseWorkBuddyProfile();
+                if (profile != null) await ChangeWorkBuddy("switch", profile);
+            };
+            workBuddyCancel.Click += async delegate { await CancelWorkBuddyLogin(); };
+            actions.Controls.AddRange(new Control[] { workBuddyLogin, workBuddyLogout, workBuddySwitch, workBuddyCancel });
             var account = WorkBuddySignalCard("WorkBuddy 登录", "正在验证", out workBuddyState,
-                out workBuddyDetail, out workBuddyVerified, out accountPulse);
+                out workBuddyDetail, out workBuddyVerified, out accountPulse, actions);
             account.Margin = new Padding(0, 0, 7, 0);
             workBuddyState.Name = "workbuddy-login-state";
             workBuddyDetail.Name = "workbuddy-login-detail";
@@ -237,11 +275,11 @@ namespace NativeDesktop
         }
 
         private static Control WorkBuddySignalCard(string caption, string initial, out Label state,
-            out Label detail, out Label receipt, out ReceiptPulse pulse)
+            out Label detail, out Label receipt, out ReceiptPulse pulse, Control actions = null)
         {
             var surface = Section();
             surface.Padding = new Padding(20, 15, 16, 14);
-            var fields = Column(29, 53, 42, -1);
+            var fields = actions == null ? Column(29, 53, 42, -1) : Column(29, 53, 42, 29, -1);
             fields.Controls.Add(Theme.Label(caption, 12, true), 0, 0);
             state = Theme.Label(initial, 22, true);
             detail = Theme.Label("", 10, quiet: true);
@@ -258,6 +296,7 @@ namespace NativeDesktop
             meter.Controls.Add(pulse, 0, 0);
             meter.Controls.Add(receipt, 1, 0);
             fields.Controls.Add(meter, 0, 3);
+            if (actions != null) fields.Controls.Add(actions, 0, 4);
             surface.Controls.Add(fields);
             return surface;
         }
@@ -269,6 +308,114 @@ namespace NativeDesktop
             if (!IsDisposed) RenderWorkBuddyAccount();
         }
 
+        private static Button AccountButton(string text, string name, int width)
+        {
+            var button = Theme.Button(text);
+            button.Name = name;
+            button.Width = width;
+            button.Height = 32;
+            button.Margin = new Padding(0, 2, 5, 0);
+            button.Visible = button.Enabled = false;
+            return button;
+        }
+
+        private string ChooseWorkBuddyProfile()
+        {
+            using (var dialog = new Form { Text = "切换 WorkBuddy 账号", ClientSize = new Size(365, 116),
+                FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent,
+                MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false })
+            {
+                var choices = new ComboBox { Left = 18, Top = 18, Width = 329, DropDownStyle = ComboBoxStyle.DropDownList };
+                var ids = new List<string>();
+                foreach (object item in workBuddyAccount.Profiles)
+                {
+                    var profile = Json.Object(item);
+                    string id = Json.Text(profile, "id");
+                    if (String.IsNullOrEmpty(id) || id == workBuddyAccount.SelectedProfile) continue;
+                    ids.Add(id);
+                    choices.Items.Add(Json.Text(profile, "name") ?? id);
+                }
+                if (ids.Count == 0) return null;
+                choices.SelectedIndex = 0;
+                var ok = Theme.Button("切换");
+                ok.SetBounds(264, 64, 83, 32);
+                ok.DialogResult = DialogResult.OK;
+                dialog.Controls.AddRange(new Control[] { choices, ok });
+                dialog.AcceptButton = ok;
+                return dialog.ShowDialog(this) == DialogResult.OK ? ids[choices.SelectedIndex] : null;
+            }
+        }
+
+        private async Task ChangeWorkBuddy(string action, string profile)
+        {
+            if (workBuddyChanging || !workBuddyAccount.ActionsAvailable) return;
+            workBuddyChanging = true;
+            RenderWorkBuddyAccount();
+            try
+            {
+                var initial = await api.WorkBuddyAction(new { action = action, profile = profile });
+                var operation = Json.Object(Json.Get(initial, "account_operation"));
+                workBuddyOperationId = Json.Text(operation, "id");
+                if (String.IsNullOrEmpty(workBuddyOperationId)) throw new InvalidOperationException();
+                while (!IsDisposed && !exiting)
+                {
+                    workBuddyAccount = await api.WorkBuddyStatus(false);
+                    operation = workBuddyAccount.Operation;
+                    if (Json.Text(operation, "id") != workBuddyOperationId) throw new InvalidOperationException();
+                    RenderWorkBuddyAccount();
+                    string stage = Json.Text(operation, "stage");
+                    if (stage == "done" || stage == "cancelled") break;
+                    if (stage == "failed" || stage == "cleanup_uncertain")
+                    {
+                        MessageBox.Show(this, stage == "cleanup_uncertain" ? "进程清理尚未确认。请保留现场。"
+                            : "WorkBuddy 未确认操作结果，请刷新状态。", "WorkBuddy 账号", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        break;
+                    }
+                    string prompt = Json.Text(operation, "prompt");
+                    if (prompt != null)
+                    {
+                        string message = stage == "confirm_login_intent" ? "现在开始这次 WorkBuddy 官方登录？"
+                            : stage == "confirm_url_handoff" ? "请在官方网页完成认证。是否继续等待此次登录？"
+                            : stage == "confirm_account_identity" ? "确认使用 WorkBuddy 回读的账号？\n" + Json.Text(operation, "account")
+                            : null;
+                        bool approve = message != null && MessageBox.Show(this, message, "WorkBuddy 官方登录",
+                            MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+                        bool confirmationChanged = false;
+                        try { await api.WorkBuddyAction(new { action = "confirm", id = workBuddyOperationId, prompt = prompt, approve = approve }); }
+                        catch (InvalidOperationException) { confirmationChanged = true; }
+                        if (confirmationChanged)
+                        {
+                            var current = (await api.WorkBuddyStatus(false)).Operation;
+                            if (Json.Text(current, "id") != workBuddyOperationId || Json.Text(current, "prompt") == prompt)
+                                throw new InvalidOperationException();
+                        }
+                    }
+                    await Task.Delay(350);
+                }
+            }
+            catch (Exception)
+            {
+                if (!IsDisposed) MessageBox.Show(this, "暂时无法确认账号操作。请检查接单是否已暂停、节点是否已离线，再刷新状态。",
+                    "WorkBuddy 账号", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally
+            {
+                workBuddyOperationId = null;
+                workBuddyChanging = false;
+            }
+            if (!IsDisposed) await RefreshWorkBuddyAccount(true);
+        }
+
+        private async Task CancelWorkBuddyLogin()
+        {
+            string id = workBuddyOperationId;
+            if (id == null) return;
+            bool needsRefresh = false;
+            try { await api.WorkBuddyAction(new { action = "cancel", id = id }); }
+            catch (Exception) { needsRefresh = true; }
+            if (needsRefresh && !IsDisposed) await RefreshWorkBuddyAccount(false);
+        }
+
         private void RenderWorkBuddyAccount()
         {
             string label = workBuddyAccount.Label;
@@ -276,6 +423,19 @@ namespace NativeDesktop
             workBuddyState.Text = label;
             workBuddyState.ForeColor = label == "已登录" ? Theme.Green : Theme.Ink;
             workBuddyDetail.Text = workBuddyAccount.Detail;
+            bool controls = workBuddyAccount.Controls;
+            bool available = controls && workBuddyAccount.ActionsAvailable && !workBuddyChanging;
+            workBuddyLogin.Visible = workBuddyLogout.Visible = workBuddySwitch.Visible = controls && !workBuddyChanging;
+            workBuddyLogin.Enabled = available;
+            workBuddyLogout.Enabled = available && label == "已登录";
+            workBuddySwitch.Enabled = available && workBuddyAccount.Profiles.Length > 1;
+            workBuddyCancel.Visible = workBuddyCancel.Enabled = workBuddyChanging && workBuddyOperationId != null
+                && Json.Text(workBuddyAccount.Operation, "action") == "login";
+            if (controls && !available && !workBuddyChanging)
+                workBuddyDetail.Text += " 暂停接单并等节点离线后可管理。";
+            if (workBuddyChanging) workBuddyDetail.Text = Json.Text(workBuddyAccount.Operation, "stage") == "preparing"
+                ? "正在检查 WorkBuddy 运行文件并准备账号操作…"
+                : "正在等待 WorkBuddy 确认账号操作…";
             double? verified = workBuddyAccount.LastVerifiedAt;
             SetReceiptText(workBuddyVerified, "最近验证", verified);
             accountPulse.Publish(workBuddyAccount.ConfirmedSample);

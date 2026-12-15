@@ -208,6 +208,10 @@ namespace NativeDesktop
         {
             return WorkBuddyAccount.FromResponse(await Send(refresh ? "api/workbuddy-auth/refresh" : "api/workbuddy-auth"));
         }
+        public Task<Dictionary<string, object>> WorkBuddyAction(object action)
+        {
+            return Send("api/workbuddy-auth/actions", action);
+        }
         private string NodeRoute(NodeStatus node) { return "api/nodes/" + Uri.EscapeDataString(node.Id); }
         public Task<Dictionary<string, object>> History(NodeStatus node) { return Send(NodeRoute(node) + "/history"); }
         public Task<Dictionary<string, object>> Toggle(NodeStatus node)

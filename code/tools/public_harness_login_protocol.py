@@ -78,7 +78,8 @@ def _notification_detail(method):
 
 class LoginProtocol:
     """Terminal states cannot restart. ACK, account presence and user identity are distinct."""
-    def __init__(self):
+    def __init__(self, *, product_version='5.9.3'):
+        self._product_version = product_version
         self.state = 'new'
         self.expected = None
         self.cancelled = False
@@ -268,7 +269,7 @@ class LoginProtocol:
                 return self._stop('initialize_rejected')
             return (self._wire({'jsonrpc': '2.0', 'method': 'initialized', 'params': {}}), self._request(2, 'product/read')), ()
         if number == 2:
-            if not _product(result) or type(result['generation']) is not int or result['generation'] < 1:
+            if not _product(result, version=self._product_version) or type(result['generation']) is not int or result['generation'] < 1:
                 return self._stop('product_rejected')
             return (self._request(3, 'account/read'),), ()
         if number in (3, 6):
@@ -342,7 +343,7 @@ class LoginProtocol:
                 return (), ()
             params = value['params']
             if value['method'] == 'product/updated':
-                if not _product(params) or type(params['generation']) is not int or params['generation'] < 1:
+                if not _product(params, version=self._product_version) or type(params['generation']) is not int or params['generation'] < 1:
                     return self._stop('product_changed', 'product_update')
                 return (), ()
             if value['method'] == 'account/updated':

@@ -65,16 +65,34 @@ class AuthStatusProtocol(WorkBuddyNodeSession):
 
 
 class AuthStatusProbe(WorkBuddyRecoverySession):
-    def __init__(self, transport):
-        super().__init__(transport, capture_account=False)
+    def __init__(self, transport, *, logout=False, product_version='5.9.3'):
+        super().__init__(transport, capture_account=False, product_version=product_version)
+        self.logout = logout
 
     def _make_protocol(self, **kwargs):
-        return AuthStatusProtocol(**kwargs)
+        return (LogoutProtocol if self.logout else AuthStatusProtocol)(**kwargs)
 
     def _stages(self, workspace, model_id, prompt):
         if model_id is not None or prompt is not None:
             raise ValueError('Account probe only')
         return super()._stages(workspace, model_id, prompt)
+
+
+class LogoutProtocol(AuthStatusProtocol):
+    logout_sent = False
+
+    def _after_auth_status(self):
+        if self.status == 'signed_out':
+            return super()._after_auth_status()
+        if self.status != 'signed_in' or self.logout_sent:
+            return self.fail('logout_unconfirmed')
+        self.logout_sent = True
+        self.account_snapshot = None
+        return (self._request('auth/logout', {}),)
+
+    def _other_bootstrap_response(self, method, result):
+        check(method == 'auth/logout' and self.logout_sent and keys(result, (), ('_meta',)) and meta(result))
+        return (self._request('account/read', {}),)
 
 
 def probe_connection(engine, command, workspace, env, fingerprint, *, cancellation=None, timeout=120):
@@ -116,7 +134,7 @@ def read_account(target, cancellation=None, *, profile_access=None):
         return _read_profile_account(recipe, assets, command, cancellation)
 
 
-def _read_profile_account(recipe, assets, command, cancellation):
+def _read_profile_account(recipe, assets, command, cancellation, *, logout=False):
     engine = None
     retain = False
     try:
@@ -126,7 +144,8 @@ def _read_profile_account(recipe, assets, command, cancellation):
     try:
         if profile.state != 'authenticated_confirmed' or profile.expected_account_digest != recipe['account_fingerprint']:
             return {'status': 'unavailable', 'reason': 'PROFILE_NOT_READY'}
-        engine = AuthStatusProbe(SupervisedACPTransport())
+        engine = AuthStatusProbe(SupervisedACPTransport(), logout=logout,
+                                 product_version=assets['product_version'])
         env = profile.begin_node_execution(assets['host_node'])
         workspace = profile.root / 'workspace'
         retain = True
@@ -143,7 +162,7 @@ def _read_profile_account(recipe, assets, command, cancellation):
             profile.close()
 
 
-def bound_target(config_path):
+def bound_target(config_path, *, prefer_agent=True):
     config = json.loads(config_path.read_bytes())
     if config['schema_version'] != 2:
         return None
@@ -151,7 +170,14 @@ def bound_target(config_path):
     profiles = {(t.recipe['profile_path'], t.recipe['account_fingerprint']) for t in targets}
     if len(profiles) != 1:
         return None
-    return next((target for target in targets if target.recipe['adapter_id'] == AGENT_ADAPTER_ID), targets[0])
+    preferred = AGENT_ADAPTER_ID if prefer_agent else PIPE_ADAPTER_ID
+    return next((target for target in targets if target.recipe['adapter_id'] == preferred), targets[0])
+
+
+def logout_account(target):
+    assets = verify_node_runtime_assets(target.assets_root, adapter_id=target.recipe['adapter_id'])
+    return _read_profile_account(target.recipe, assets, workbuddy_command(assets, named_pipe=False),
+                                 None, logout=True)
 
 
 def main(argv=None):
