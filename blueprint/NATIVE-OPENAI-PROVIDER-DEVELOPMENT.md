@@ -86,3 +86,5 @@ unknown用量无usage字段（包括流），include_usage只是被接受的请�
 实际 Bridge HTTP 并发复审发现，多个普通 Provider 请求可同时观察同一任务并占满 Bridge 既有的两个有界 store 位置，导致 Node 心跳收到 `503/store_busy` 后退出。最小修正仅在普通 Provider 入口限制同时进行的 Bridge 源端 IO 为一个：非阻塞锁，竞争立即拒绝（lookup 为 `503/PROVIDER_BUSY`；submit 阶段沿用保守 `409/EXECUTION_UNCERTAIN`，已接受观察为 `409/PROVIDER_BUSY`），不等待、不重试、不新增任务队列；已接受任务的观察仍按既有合同返回未知/冲突，不伪造失败或成功。流式 yield、轮询间隔和客户端消费期间不持锁。Bridge、Node、Adapter 和原生 Sub2API 不变。
 
 该限制作用于一个 Provider 进程，与现有单 Provider/单 Node 试验部署合同一致。它不是跨进程限流器，不承诺抵御其他源客户端、多个 Provider 副本或已超时但仍在 Bridge 内执行的操作。并发拒绝不代表任务不存在，也不代表安全自动重发无幂等键的请求。重新观察已知 key 仍回到原任务，不重新推理。
+
+2026-12-17 回归补充：新请求仍即时拒忙。已经受理的请求若只碰到本进程源端锁竞争，在原时限内继续读取同一任务，保留 SSE 心跳和游标。来自账本的实际错误仍按原合同返回。离线回归在首段正文后并发模拟一次拒忙，新请求返回 409，原流继续输出至 `[DONE]`，执行次数为一。

@@ -119,6 +119,11 @@ def sse(value):
     return ("data: " + canonical(value) + "\n\n").encode()
 
 
+class _SourceBusy(ChannelError):
+    def __init__(self):
+        super().__init__("PROVIDER_BUSY", 409, accepted=False)
+
+
 class OpenAIProvider:
     def __init__(self, services, *, mode="disabled", wait_seconds=2700, poll_seconds=.25, workbuddy_chat=False,
                  workbuddy_client_tools=False):
@@ -216,7 +221,10 @@ class OpenAIProvider:
                 if task.get("result") or task.get("result_expired"):
                     return 200, completion(task), {}
                 self._pause(task, deadline)
-                task = self._call_bridge(service.bridge.task, context[4])
+                try:
+                    task = self._call_bridge(service.bridge.task, context[4])
+                except _SourceBusy:
+                    continue
         except ChannelError as error:
             raise self._accepted_error(error) from None
 
@@ -256,9 +264,9 @@ class OpenAIProvider:
 
     def _call_bridge(self, method, *args):
         # One source call leaves the Bridge's other bounded slot for the Node.
-        # Refuse contention immediately: no waiter queue, retry or execution slot.
+        # Admission fails immediately; accepted observers keep their own deadline.
         if not self._bridge_io.acquire(blocking=False):
-            raise ChannelError("PROVIDER_BUSY", 409, accepted=False)
+            raise _SourceBusy()
         try:
             return method(*args)
         finally:
@@ -333,9 +341,16 @@ class OpenAIProvider:
                 if task.get("result") or task.get("result_expired"):
                     final = completion(task)
                 else:
-                    page = self._call_bridge(lambda: project_events(
-                        bridge.events(task_id, cursor, format="v2"), task, identity,
-                        request_digest, frozen_binding, bridge, cursor))
+                    try:
+                        page = self._call_bridge(lambda: project_events(
+                            bridge.events(task_id, cursor, format="v2"), task, identity,
+                            request_digest, frozen_binding, bridge, cursor))
+                    except _SourceBusy:
+                        self._pause(task, deadline)
+                        frame = heartbeat()
+                        if frame:
+                            yield frame
+                        continue
                     final = None
                     for event in page["events"]:
                         kind, data = event["type"], event["data"]
@@ -393,7 +408,10 @@ class OpenAIProvider:
                     yield frame
                 # Refresh liveness and validate the same task. Durable event
                 # pages still own the sequence; no subsequent call can submit.
-                task = self._call_bridge(bridge.task, task_id)
+                try:
+                    task = self._call_bridge(bridge.task, task_id)
+                except _SourceBusy:
+                    continue
                 self._check(task, context)
         except ChannelError as error:
             yield sse(self._accepted_error(error).body())

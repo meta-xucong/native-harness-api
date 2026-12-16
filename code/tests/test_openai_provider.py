@@ -98,6 +98,48 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(self.call()[0], 200)
         self.assertEqual(self.bridge.submissions, 1)
 
+    def test_rejected_new_request_does_not_cut_off_accepted_stream(self):
+        self.provider.wait_seconds = 5
+        self.bridge.ready = False
+        self.bridge.pages = [
+            page(("text_delta", {"text": "O"}), more=True),
+            page(("text_delta", {"text": "K"}),
+                 ("task_terminal", {"outcome": "succeeded", "liveness": "stopped_confirmed"}),
+                 start=2, terminal=3),
+        ]
+        self.bridge.terminal_result = task_result()["result"] | {
+            "output_blocks": [{"type": "text", "text": "OK"}],
+        }
+        _, stream, _ = self.call(dict(request(), stream=True))
+        next(stream.frames)
+        self.assertIn(b'"content":"O"', next(stream.frames))
+        entered, release = threading.Event(), threading.Event()
+
+        def reject_at_capacity(_):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("test did not release the new request")
+            raise ChannelError("queue_capacity", 429, accepted=False)
+
+        with patch.object(self.bridge, "submit", side_effect=reject_at_capacity):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                other = pool.submit(self.call, key="different-operation")
+                try:
+                    self.assertTrue(entered.wait(5))
+                    with patch("native_harness_api.openai_provider.STREAM_HEARTBEAT_SECONDS", 0):
+                        self.assertEqual(next(stream.frames), b": observing\n\n")
+                finally:
+                    release.set()
+                with self.assertRaises(ChannelError) as caught:
+                    other.result(timeout=5)
+                self.assertEqual((caught.exception.code, caught.exception.status, caught.exception.accepted),
+                                 ("PROVIDER_BUSY", 409, False))
+
+        remaining = b"".join(stream.frames)
+        self.assertIn(b'"content":"K"', remaining)
+        self.assertTrue(remaining.endswith(b"data: [DONE]\n\n"))
+        self.assertEqual(self.bridge.submissions, 1)
+
     def test_terminal_projection_task_read_uses_source_io_budget(self):
         self.bridge.ready = False
         self.bridge.pages = [page(("task_terminal", {"outcome":"succeeded",
