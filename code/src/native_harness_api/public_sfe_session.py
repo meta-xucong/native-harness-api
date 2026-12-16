@@ -537,7 +537,7 @@ class PublicSfeSession:
                 or tool.get('name') not in (None, name)
                 or not same_arguments(tool['rawInput'], arguments)):
             return 'subject_mismatch'
-        if not self.mcp_handoff.authorize_once(name, tool['rawInput']):
+        if not self.mcp_handoff.authorize_once(name, tool['rawInput'], tool['toolCallId']):
             return 'outside_tool_scope'
         return None
 

@@ -11,17 +11,19 @@ TOOL_REQUEST_FIELDS = {TOOLS_FIELD, PARENT_FIELD}
 TOOL_ERRORS = {'CLIENT_TOOL_HANDOFF_MISSING', 'CLIENT_TOOL_HANDOFF_CONFLICT', 'CLIENT_TOOL_HANDOFF_INCOMPLETE',
                'CLIENT_TOOL_PERMISSION_DENIED'}
 TOOL_NAME = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
-LOCAL_CALL = re.compile(r'^call_native_(task_[0-9a-f]{32})$')
+LOCAL_CALL = re.compile(r'^call_native_(task_[0-9a-f]{32})(?:_([2-8]))?$')
 MAX_TOOLS = 64
 MAX_ARGUMENT_BYTES = 16 * 1024
+MAX_TOOL_PROPOSALS = 8
+TOOL_PERMISSION_REASONS = frozenset({'missing_tool_evidence', 'subject_mismatch', 'option_unavailable', 'outside_tool_scope'})
 
 
 def tool_name(name):
     return isinstance(name, str) and TOOL_NAME.fullmatch(name) is not None
 
 
-def client_call_id(task_id):
-    value = 'call_native_' + task_id
+def client_call_id(task_id, index=0):
+    value = 'call_native_' + task_id + ('' if index == 0 else '_' + str(index+1))
     if LOCAL_CALL.fullmatch(value) is None:
         raise ValueError('Tool proposal requires a durable Native task ID')
     return value
@@ -30,6 +32,11 @@ def client_call_id(task_id):
 def client_call_task(call_id):
     match = LOCAL_CALL.fullmatch(call_id) if isinstance(call_id, str) else None
     return match[1] if match else None
+
+
+def client_call_index(call_id):
+    match = LOCAL_CALL.fullmatch(call_id) if isinstance(call_id, str) else None
+    return int(match[2] or '1') - 1 if match else None
 
 
 def valid_arguments(arguments):
@@ -87,15 +94,40 @@ def valid_tool_request(value):
 
 
 def valid_parent(value):
-    return (isinstance(value, dict) and set(value) == {'id', 'call'}
-            and client_call_task(value['id']) is not None and valid_call(value['call']))
+    if type(value) is not dict or set(value) not in ({'id', 'call'}, {'id', 'call', 'previous'}):
+        return False
+    task, index = client_call_task(value['id']), client_call_index(value['id'])
+    if task is None or not valid_call(value['call']):
+        return False
+    if index == 0:
+        return 'previous' not in value
+    previous = value.get('previous')
+    return (type(previous) is list and len(previous) == index and all(
+        type(item) is dict and set(item) == {'id', 'call'} and item['id'] == client_call_id(task, offset)
+        and valid_call(item['call']) for offset,item in enumerate(previous)))
 
 
 def allow_client_tools(request, call):
     tools = request.get(TOOLS_FIELD)
     parent = request.get(PARENT_FIELD)
+    answered = [parent, *parent.get('previous', [])] if parent else []
     return (valid_call(call) and valid_tool_request(tools) and any(t['name'] == call['name'] for t in tools['tools'])
-            and (parent is None or not same_client_call(parent['call'], call)))
+            and not any(same_client_call(p['call'], call) for p in answered))
+
+
+def result_proposals(result):
+    single, multiple = result.get('client_tool_call'), result.get('client_tool_calls')
+    if multiple is not None:
+        if (single is not None or type(multiple) is not list or not 2 <= len(multiple) <= MAX_TOOL_PROPOSALS
+                or any(not valid_call(call) or any(same_client_call(call, old) for old in multiple[:index])
+                       for index, call in enumerate(multiple))):
+            raise ValueError('Invalid WorkBuddy client tool proposals')
+        return multiple
+    if single is None:
+        return []
+    if not valid_call(single):
+        raise ValueError('Invalid WorkBuddy client tool proposal')
+    return [single]
 
 
 def normalize_tools(tools, choice, parallel):

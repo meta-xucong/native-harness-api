@@ -35,6 +35,7 @@ def main():
     parser.add_argument('--sdk-tool-receipts', type=Path, help='Replay the two verified tool receipts from the SDK loopback fixture')
     parser.add_argument('--agentserver-sdk', type=Path, help='Run the two tool legs through the official SDK and a loopback model')
     parser.add_argument('--agentserver-product', type=Path)
+    parser.add_argument('--serial-tool-fixture', action='store_true')
     args = parser.parse_args()
     require_clean(args.upstream, UPSTREAM_SHA)
     if (args.dsh is None) != (args.node is None):
@@ -48,6 +49,8 @@ def main():
         parser.error('--sdk-tool-receipts requires --client-tools')
     if args.agentserver_sdk and (not args.client_tools or not args.agentserver_product or args.sdk_tool_receipts):
         parser.error('--agentserver-sdk requires --client-tools and --agentserver-product without replay')
+    if args.serial_tool_fixture and not args.agentserver_sdk:
+        parser.error('--serial-tool-fixture requires --agentserver-sdk')
 
     if args.client_tools:
         sdk = [path for path in (args.dsh / 'node_modules/.pnpm').glob(
@@ -142,8 +145,8 @@ def main():
                                     row['model_request_id'] for row in seen if row['stage'] != 'title']
                             print(json.dumps({'sdk_calls': seen, 'sdk_usage': result['session'].get('usage'),
                                               'handoff_catalog': mcp_handoff.catalog_listed,
-                                              'handoff_outcome': mcp_handoff.proposal is not None,
-                                              'approved_call': mcp_handoff.approved_call is not None}), flush=True)
+                                              'handoff_outcome': bool(mcp_handoff.proposals),
+                                              'approved_call': bool(mcp_handoff.approved_calls)}), flush=True)
                     if result['fault']:
                         summary = result['session']
                         print(json.dumps({'fixture_fault': result['fault'], 'session': summary['failure_code'],
@@ -195,6 +198,8 @@ def main():
                     env['NATIVE_SDK_RECEIPT_BILLING'] = '1'
                 if args.agentserver_sdk:
                     env['NATIVE_SDK_EAGER_TOOL_FIXTURE'] = '1'
+                if args.serial_tool_fixture:
+                    env['NATIVE_DSH_SERIAL_TOOL_FIXTURE'] = '1'
                 test_name = 'TestNativeWorkBuddyDSH'
             subprocess.run([args.go, 'test', '-tags', 'unit', '-overlay', str(overlay),
                             './internal/service', '-run', f'^{test_name}$', '-count=1', '-v'],
@@ -216,7 +221,7 @@ def main():
                                                        'Fixture first response', 'Isolated follow-up']
             if args.client_tools:
                 result = json.loads(calls[3][2].split('\n', 1)[1])[-1]
-                assert result['role'] == 'tool' and result['content'] == '42'
+                assert result['role'] == 'tool' and result['content'] == ('43' if args.serial_tool_fixture else '42')
                 assert store.capabilities(store.scope)['queue']['active_tasks'] == 0
                 with closing(sqlite3.connect((root/'ledger.sqlite').as_uri() + '?mode=ro', uri=True)) as db:
                     receipts = [json.loads(row[0])['usage'] for row in db.execute(
@@ -227,6 +232,8 @@ def main():
                                      else [(2, 1, 1, 1), (3, 1, 2, 1), (7, 1, 1, 0)])
                 if args.agentserver_sdk:
                     expected_receipts = [(3, 1, 2, 0), (7, 1, 1, 1)]
+                    if args.serial_tool_fixture:
+                        expected_receipts.insert(1, (4, 1, 2, 1))
                 for wanted in (expected_receipts, [(15, 2, 4, 1)]):
                     total = tuple(map(sum, zip(*wanted)))
                     usage, = (item for item in receipts if tuple(item[k] for k in keys) == total)
@@ -248,8 +255,9 @@ def main():
                         print(json.dumps({'sdk_model_request_id': sdk_receipt['model_request_id'],
                                           'native_receipt': row}), flush=True)
                 if args.agentserver_sdk:
+                    proposal_steps = ['title', 'proposal'] + (['second-proposal'] if args.serial_tool_fixture else []) + ['proposal-end']
                     assert [[row['stage'] for row in records] for records in sdk_observations] == [
-                        ['title', 'proposal', 'proposal-end'], ['title', 'continuation']]
+                        proposal_steps, ['title', 'continuation']]
                     assert any(name.startswith('mcp__native_client_') and name.endswith('__fixture_tool')
                                for name in sdk_observations[0][1]['functions'])
                     print(f'Isolated SDK run and journal retained at {root}')

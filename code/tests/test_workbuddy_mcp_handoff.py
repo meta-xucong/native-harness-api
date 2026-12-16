@@ -124,10 +124,32 @@ class HandoffTests(unittest.TestCase):
         event(protocol, update)
         reply, = unpack(protocol.receive(wire(permission)))
         self.assertEqual(reply['result']['outcome'], {'outcome': 'selected', 'optionId': 'allow_once'})
-        self.assertFalse(self.handoff.authorize_once(update['_meta']['codebuddy.ai/toolName'], {'a': 2}))
+        self.assertTrue(self.handoff.authorize_once(update['_meta']['codebuddy.ai/toolName'], {'a': 2}, 'call-1'))
+        self.assertFalse(self.handoff.authorize_once(update['_meta']['codebuddy.ai/toolName'], {'a': 3}, 'call-1'))
         self.assertTrue(self.call(3)['isError'])
         self.assertFalse(self.call(2)['isError'])
         self.assertTrue(self.handoff.seal()[1])
+
+    def test_distinct_deferred_calls_are_separately_approved_and_repeated_delivery_is_safe(self):
+        protocol, _ = self.turn()
+        for index in (1, 2):
+            update, permission = self.permission_fixture()
+            call_id = 'call-' + str(index)
+            update.update(toolCallId=call_id, rawInput={
+                'toolName': update['_meta']['codebuddy.ai/toolName'], 'params': {'a': index}})
+            update['_meta']['codebuddy.ai/toolName'] = 'DeferExecuteTool'
+            permission['id'] += index
+            permission['params']['subject']['toolCall'].update(toolCallId=call_id, rawInput={'a': index})
+            event(protocol, update)
+            reply, = unpack(protocol.receive(wire(permission)))
+            self.assertEqual(reply['result']['outcome'], {'outcome': 'selected', 'optionId': 'allow_once'})
+            first = self.call(index)
+            self.assertFalse(first['isError'])
+            self.assertEqual(first, self.call(index))
+        proposals, conflict, listed = self.handoff.seal()
+        self.assertTrue(listed)
+        self.assertFalse(conflict)
+        self.assertEqual(proposals, [{'name': 'fixture', 'arguments': {'a': i}} for i in (1, 2)])
 
     def test_late_update_matches_while_permission_is_waiting(self):
         protocol, _ = self.turn()
@@ -217,7 +239,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(protocol.receive(wire({'jsonrpc': '2.0', 'method': '$/cancel_request',
                                                 'params': {'requestId': permission['id']}})), ())
         self.assertEqual(event(protocol, update), ())
-        self.assertIsNone(self.handoff.approved_call)
+        self.assertFalse(self.handoff.approved_calls)
         self.assertTrue(self.call(2)['isError'])
 
     def test_permission_requires_native_tool_identity_scope_and_temporary_option(self):
@@ -282,7 +304,9 @@ class HandoffTests(unittest.TestCase):
                             'cleanup': dict.fromkeys(('host_exited', 'owned_job_empty', 'handles_closed',
                                                       'cleanup_complete', 'io_threads_stopped'), True),
                             'session': protocol.evidence(), 'client_tool_error': 'CLIENT_TOOL_PERMISSION_DENIED'}
-                self.assertEqual(project_result(evidence, 'model')['code'], 'CLIENT_TOOL_PERMISSION_DENIED')
+                result = project_result(evidence, 'model')
+                self.assertEqual(result['code'], 'CLIENT_TOOL_PERMISSION_DENIED')
+                self.assertEqual(result['tool_error_reason'], diagnostic['permission_reason'])
                 evidence['cleanup_confirmed'] = False
                 self.assertEqual(project_result(evidence, 'model'), PENDING)
 
@@ -296,6 +320,9 @@ class HandoffTests(unittest.TestCase):
                                 'turn': {'outcome': 'succeeded', 'terminal_reason': 'end_turn', 'text': '',
                                          'terminal_observed': True, 'insert_acknowledged': True}}}
         self.assertEqual(project_result(evidence, 'model')['client_tool_call'], evidence['client_tool_call'])
+        batch = dict(evidence)
+        batch['client_tool_calls'] = [batch.pop('client_tool_call'), {'name': 'fixture', 'arguments': {'a': 3}}]
+        self.assertEqual(project_result(batch, 'model')['client_tool_calls'], batch['client_tool_calls'])
         evidence['session']['session_close_acknowledged'] = False
         self.assertEqual(project_result(evidence, 'model'), PENDING)
         evidence['session']['session_close_acknowledged'] = True

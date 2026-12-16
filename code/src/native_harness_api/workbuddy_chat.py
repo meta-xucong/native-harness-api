@@ -1,7 +1,7 @@
 """Chat Completions inputs with a documented WorkBuddy CLI representation."""
 
 from .errors import ChannelError
-from .workbuddy_tool_contract import MAX_ARGUMENT_BYTES, client_call_task, valid_call
+from .workbuddy_tool_contract import MAX_ARGUMENT_BYTES, client_call_id, client_call_index, client_call_task, valid_call
 
 OUTPUT_LIMIT_FIELD = "workbuddy_max_output_tokens"
 MAX_REQUESTED_OUTPUT = 2**31 - 1
@@ -59,7 +59,7 @@ def history_tool_call(item):
 def text_history(messages, *, client_tools=False):
     if not isinstance(messages, list) or not 1 <= len(messages) <= 256:
         raise ChannelError("INVALID_MESSAGES", 400, param="messages")
-    history, pending, seen = [], {}, set()
+    history, pending, seen, answered = [], {}, set(), {}
     parent = None
     for message in messages:
         if not isinstance(message, dict) or not {'role', 'content'} <= set(message):
@@ -85,6 +85,7 @@ def text_history(messages, *, client_tools=False):
             if not isinstance(call_id, str) or call_id not in pending:
                 raise ChannelError('INVALID_TOOL_HISTORY', 400, param='messages')
             parent = {'id': call_id, 'call': pending.pop(call_id)}
+            answered[call_id] = parent
             history.append({**message, 'content': text_content(content, empty=True)})
             continue
         if set(message) != {'role', 'content'}:
@@ -95,8 +96,14 @@ def text_history(messages, *, client_tools=False):
     if pending:
         raise ChannelError('INVALID_TOOL_HISTORY', 400, param='messages')
     if history[-1]["role"] == 'tool':
-        if client_call_task(parent['id']) is None:
+        task, index = client_call_task(parent['id']), client_call_index(parent['id'])
+        if task is None:
             raise ChannelError('UNKNOWN_CLIENT_TOOL_CALL', 400, param='messages')
+        if index:
+            previous = [answered.get(client_call_id(task, offset)) for offset in range(index)]
+            if any(item is None for item in previous):
+                raise ChannelError('CLIENT_TOOL_RESULT_MISMATCH', 409, accepted=False, param='messages')
+            parent = dict(parent, previous=previous)
     elif history[-1]["role"] != "user":
         raise ChannelError("LAST_MESSAGE_MUST_BE_USER", 400, param="messages")
     return history, parent

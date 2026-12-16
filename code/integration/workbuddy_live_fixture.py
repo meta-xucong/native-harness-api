@@ -28,7 +28,13 @@ class ToolModel(BaseHTTPRequestHandler):
             if self.server.continuation:
                 stage, usage = 'continuation', (15, 2, 4, 1)
                 delta = {'content': '42'}
-            elif self.server.seen[-1]['stage'] == 'proposal':
+            elif self.server.serial_batch and self.server.seen[-1]['stage'] == 'proposal':
+                assert any(message.get('role') == 'tool' for message in turns)
+                stage, usage = 'second-proposal', (4, 1, 2, 1)
+                mode = 'DeferExecuteTool' if native_call not in functions else native_call
+                params = {'toolName': native_call, 'params': {'a': 3}} if mode == 'DeferExecuteTool' else {'a': 3}
+                delta, stop = self.tool(mode, params, 'sdk-second-proposal'), 'tool_calls'
+            elif self.server.seen[-1]['stage'] in ('proposal', 'second-proposal'):
                 assert any(message.get('role') == 'tool' for message in turns)
                 stage, usage = 'proposal-end', (7, 1, 1, 1)
                 delta = {'content': 'Waiting for the client result.'}
@@ -79,6 +85,7 @@ def agentserver_fixture(args, workspace, mcp_handoff, messages, env):
     sdk = args.agentserver_sdk.resolve(strict=True)
     with ThreadingHTTPServer(('127.0.0.1', 0), ToolModel) as server:
         server.seen = []
+        server.serial_batch = args.serial_tool_fixture
         server.continuation = messages[-1]['role'] == 'tool'
         server.mcp_name = mcp_handoff.server_name
         for key in ('HOME', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'CODEBUDDY_CONFIG_DIR'):

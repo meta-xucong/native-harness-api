@@ -17,7 +17,7 @@ from .public_sfe_session import safe_failed_frame
 from .stage_timing import timed_stage
 from .workbuddy_chat import OUTPUT_LIMIT_FIELD
 from .workbuddy_mcp_handoff import MCPHandoff
-from .workbuddy_tool_contract import TOOLS_FIELD, TOOL_ERRORS, valid_call
+from .workbuddy_tool_contract import TOOLS_FIELD, TOOL_ERRORS, TOOL_PERMISSION_REASONS, result_proposals
 from .workbuddy_token_usage import METERED_MODELS, measured_usage
 
 PENDING = {'outcome': 'pending', 'liveness': 'unknown', 'code': 'EXECUTION_UNCERTAIN'}
@@ -102,11 +102,14 @@ def project_result(value, model):
         return dict(PENDING)
     if turn['terminal_reason'] == 'error' and session.get('session_close_acknowledged') is not True:
         return dict(PENDING)
-    proposal, tool_error = value.get('client_tool_call'), value.get('client_tool_error')
-    if proposal is not None or tool_error is not None:
+    try:
+        proposals = result_proposals(value)
+    except ValueError:
+        return dict(PENDING)
+    tool_error = value.get('client_tool_error')
+    if proposals or tool_error is not None:
         if (session.get('session_close_acknowledged') is not True or session.get('prompt_intent_issued') is not True
-                or (proposal is not None and (outcome != 'succeeded' or turn['terminal_reason'] != 'end_turn'
-                                              or not valid_call(proposal)))
+                or (proposals and (outcome != 'succeeded' or turn['terminal_reason'] != 'end_turn'))
                 or (tool_error is not None and tool_error not in TOOL_ERRORS)):
             return dict(PENDING)
     content = turn.get('text')
@@ -117,7 +120,7 @@ def project_result(value, model):
             return dict(PENDING)
     except UnicodeError:
         return dict(PENDING)
-    if outcome == 'succeeded' and not content.strip() and proposal is None and tool_error is None:
+    if outcome == 'succeeded' and not content.strip() and not proposals and tool_error is None:
         return dict(PENDING)
     result = {'outcome': outcome, 'liveness': 'stopped_confirmed',
               'output_blocks': [{'type': 'refusal' if turn['terminal_reason'] == 'refusal' else 'text', 'text': content}] if outcome == 'succeeded' else [],
@@ -129,8 +132,13 @@ def project_result(value, model):
         result['code'] = 'NATIVE_EMPTY_RESULT' if turn['terminal_reason'] == 'max_tokens' else 'NATIVE_FAILED'
     if tool_error is not None:
         result.update(outcome='failed', output_blocks=[], code=tool_error)
-    elif proposal is not None:
-        result.update(output_blocks=[], client_tool_call=proposal)
+        reason = (session.get('first_failed_frame') or {}).get('permission_reason')
+        if tool_error == 'CLIENT_TOOL_PERMISSION_DENIED' and reason in TOOL_PERMISSION_REASONS:
+            result['tool_error_reason'] = reason
+    elif proposals:
+        field = 'client_tool_call' if len(proposals) == 1 else 'client_tool_calls'
+        result.update(output_blocks=[])
+        result[field] = proposals[0] if len(proposals) == 1 else proposals
     return result
 
 
@@ -240,7 +248,7 @@ class DurableNativeAdapter:
                         if conflict:
                             evidence['client_tool_error'] = 'CLIENT_TOOL_HANDOFF_CONFLICT'
                         elif proposal is not None:
-                            evidence['client_tool_call'] = proposal
+                            evidence['client_tool_calls' if isinstance(proposal, list) else 'client_tool_call'] = proposal
                         elif handoff.required or not listed or not turn.get('text', '').strip():
                             evidence['client_tool_error'] = 'CLIENT_TOOL_HANDOFF_MISSING'
                     elif turn.get('terminal_reason') == 'max_tokens' and (proposal is not None or handoff.required):

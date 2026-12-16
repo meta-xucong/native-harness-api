@@ -16,8 +16,8 @@ from .event_contract import project_events
 from .facade import Facade
 from .http_server import EventStream, single_header
 from .workbuddy_chat import MAX_REQUESTED_OUTPUT, MAX_WORKBUDDY_HTTP_BYTES, OUTPUT_LIMIT_FIELD, text_history
-from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, TOOL_REQUEST_FIELDS, client_call_task,
-                                    normalize_tools, same_client_call)
+from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, TOOL_ERRORS, TOOL_REQUEST_FIELDS,
+                                    client_call_index, client_call_task, normalize_tools, result_proposals, same_client_call)
 
 MAX_OBSERVATION_WAIT_SECONDS = 7200
 STREAM_HEARTBEAT_SECONDS = 15
@@ -171,10 +171,12 @@ class OpenAIProvider:
         request_digest = digest(request)
         task = self._call_bridge(service.bridge.lookup, identity.origin_key)
         if task is None:
+            if parent:
+                next_proposal = self._check_tool_parent(service, request['model'], parent)
+                if next_proposal is not None:
+                    return self._next_tool_response(next_proposal, stream)
             if resume is not None:
                 raise ChannelError("TASK_NOT_FOUND", 404, accepted=False)
-            if parent:
-                self._check_tool_parent(service, request['model'], parent)
             bindings = self.core.validated_bindings(service, self.core.mode)
             if not service.accepting_new:
                 raise ChannelError("NEW_ADMISSION_DISABLED", 503, accepted=False)
@@ -200,6 +202,9 @@ class OpenAIProvider:
             frozen_binding = digest(task["request"]["binding"])
         deadline = time.monotonic() + self.wait_seconds
         context = (service.bridge, identity, request_digest, frozen_binding, task["remote_task_id"])
+        if (task.get('result') or {}).get('code') in TOOL_ERRORS:
+            # A replay can return the original error before committing SSE headers.
+            completion(task)
         if stream:
             # Reserve the final error flush inside, never beyond, the budget.
             observe_deadline = deadline - min(.05, self.wait_seconds / 2)
@@ -217,6 +222,7 @@ class OpenAIProvider:
 
     def _check_tool_parent(self, service, model, parent):
         task_id = client_call_task(parent['id'])
+        index = client_call_index(parent['id'])
         task = self._call_bridge(service.bridge.task, task_id)
         try:
             identity = Identity(**task['identity'])
@@ -225,12 +231,28 @@ class OpenAIProvider:
                 raise ValueError('Tool parent owner mismatch')
             checked_task(task, identity, task['request_digest'], service.bridge.ledger_instance)
             result = task['result']
+            proposals = result_proposals(result)
+            received = [*(item['call'] for item in parent.get('previous', [])), parent['call']]
             if (task.get('result_expired') or task['request']['binding']['model_alias'] != model
-                    or result.get('outcome') != 'succeeded' or not same_client_call(result.get('client_tool_call'), parent['call'])
+                    or result.get('outcome') != 'succeeded' or len(proposals) <= index or len(received) != index+1
+                    or not all(same_client_call(stored, caller) for stored, caller in zip(proposals, received))
                     or completion(task)['choices'][0]['finish_reason'] != 'tool_calls'):
                 raise ValueError('Tool parent result mismatch')
+            if index + 1 < len(proposals):
+                return completion(task, proposal_index=index+1)
         except (KeyError, TypeError, ValueError, AttributeError, ChannelError):
             raise ChannelError('CLIENT_TOOL_RESULT_MISMATCH', 409, accepted=False, param='messages') from None
+
+    @staticmethod
+    def _next_tool_response(reply, stream):
+        if not stream:
+            return 200, reply, {}
+        base = {**reply, 'object': 'chat.completion.chunk'}
+        tool, = reply['choices'][0]['message']['tool_calls']
+        frames = (sse({**base, 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'tool_calls': [
+            {'index': 0, **tool}]}, 'finish_reason': None}]}),
+            sse({**base, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}]}), b'data: [DONE]\n\n')
+        return 200, EventStream((frame for frame in frames), time.monotonic()+5), {}
 
     def _call_bridge(self, method, *args):
         # One source call leaves the Bridge's other bounded slot for the Node.
@@ -245,8 +267,8 @@ class OpenAIProvider:
     @staticmethod
     def _accepted_error(error):
         # Conflict is not an anti-retry mechanism: many SDKs retry HTTP 409.
-        return ChannelError(error.code, 410 if error.status == 410 else 409,
-                            accepted=True, param=error.param)
+        status = 422 if error.code in TOOL_ERRORS else (410 if error.status == 410 else 409)
+        return ChannelError(error.code, status, accepted=True, param=error.param, reason=error.reason)
 
     @staticmethod
     def _check(task, context):
@@ -340,7 +362,7 @@ class OpenAIProvider:
                         elif kind == "completion":
                             final = data
                         elif kind == "task_error":
-                            raise ChannelError(data["code"], data["status"], accepted=True)
+                            raise ChannelError(data["code"], data["status"], accepted=True, reason=data.get('reason'))
                         else:
                             frame = heartbeat()
                             if frame:
@@ -375,5 +397,9 @@ class OpenAIProvider:
                 self._check(task, context)
         except ChannelError as error:
             yield sse(self._accepted_error(error).body())
+            if error.code in TOOL_ERRORS:
+                # End transport after the explicit error, without a success choice or usage.
+                # The raw Chat Completions gateway otherwise replaces the error with a truncation.
+                yield b'data: [DONE]\n\n'
         except Exception:
             yield sse(ChannelError("OBSERVATION_UNAVAILABLE", 409, accepted=True).body())

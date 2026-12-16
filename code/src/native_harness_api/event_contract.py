@@ -91,6 +91,8 @@ def project_events(page, task, identity, request_digest, frozen_binding, bridge,
                                     "NATIVE_EMPTY_RESULT", "NATIVE_MODEL_MISMATCH"} | TOOL_ERRORS:
                     raise
                 data, kind = {"code": exc.code, "status": exc.status}, "task_error"
+                if exc.reason is not None:
+                    data['reason'] = exc.reason
         else:
             invalid()
         if terminal == seen and kind not in {"completion", "task_error"}:

@@ -78,17 +78,27 @@ it('uses the stock DSH transport through a stock Sub2API forwarder and Native Wo
       const events = agent.session.snapshotEvents()
       const results = events.filter(event => event.type === 'tool/result')
       const assistants = events.filter(event => event.type === 'assistant/message')
-      const call = assistants.flatMap(event => event.data.message.content).find(block => block.type === 'tool-call')
-      expect(executions).toBe(1)
-      expect(results).toHaveLength(1)
+      const calls = assistants.flatMap(event => event.data.message.content).filter(block => block.type === 'tool-call')
+      const serial = process.env.NATIVE_DSH_SERIAL_TOOL_FIXTURE === '1'
+      const count = serial ? 2 : 1
+      const call = calls[0]
+      expect(executions).toBe(count)
+      expect(results).toHaveLength(count)
+      expect(calls).toHaveLength(count)
       expect(call?.id).toMatch(/^call_native_task_[0-9a-f]{32}$/)
       expect(results[0]?.data.message).toMatchObject({ toolCallId: call?.id, content: [{ type: 'text', text: '42' }], isError: false })
+      if (serial) {
+        expect(calls[1]?.id).toBe(`${call?.id}_2`)
+        expect(results[1]?.data.message).toMatchObject({ toolCallId: calls[1]?.id, content: [{ type: 'text', text: '43' }], isError: false })
+      }
       expect(assistants.at(-1)?.data.message.content).toEqual([{ type: 'text', text: '42' }])
       const directlyAdvertisedTool = process.env.NATIVE_SDK_EAGER_TOOL_FIXTURE === '1'
       expect(assistants.map(event => event.data.usage)).toEqual([
         expect.objectContaining(directlyAdvertisedTool
-          ? { inputTokens: 6, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 1, totalTokens: 12 }
+          ? serial ? { inputTokens: 7, outputTokens: 3, cacheReadTokens: 5, cacheWriteTokens: 2, totalTokens: 17 }
+            : { inputTokens: 6, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 1, totalTokens: 12 }
           : { inputTokens: 6, outputTokens: 3, cacheReadTokens: 4, cacheWriteTokens: 2, totalTokens: 15 }),
+        ...(serial ? [expect.toSatisfy((usage) => !usage || usage.totalTokens === 0)] : []),
         expect.objectContaining({ inputTokens: 10, outputTokens: 2, cacheReadTokens: 4, cacheWriteTokens: 1, totalTokens: 17 }),
       ])
 
@@ -98,7 +108,8 @@ it('uses the stock DSH transport through a stock Sub2API forwarder and Native Wo
       })
       expect(denied.finish.kind).toBe('error')
       expect(JSON.stringify(denied.finish)).toContain('CLIENT_TOOL_PERMISSION_DENIED')
-      expect(executions).toBe(1)
+      expect(JSON.stringify(denied.finish)).toContain('missing_tool_evidence')
+      expect(executions).toBe(count)
     }
   } finally {
     dispose()

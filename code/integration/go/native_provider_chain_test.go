@@ -152,20 +152,30 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
     require.NoError(t, err)
     gateway.Close()
     clientTools := os.Getenv("NATIVE_DSH_CLIENT_TOOLS") == "1"
+    serial := os.Getenv("NATIVE_DSH_SERIAL_TOOL_FIXTURE") == "1"
+    final := 3
+    if serial { final++ }
     if clientTools {
-        require.Len(t, upstream.seen, 5)
-        require.Len(t, streams, 5)
+        require.Len(t, upstream.seen, final+2)
+        require.Len(t, streams, final+2)
         require.True(t, streams[2].done(), "first tool call SSE must end with [DONE]")
-        require.True(t, streams[3].done(), "same-ID continuation SSE must end with [DONE]")
-        require.False(t, streams[4].done(), "missing evidence must end with a refusal, not [DONE]")
+        require.True(t, streams[final].done(), "same-ID continuation SSE must end with [DONE]")
+        require.True(t, streams[final+1].done(), "tool error must end the transport without a truncation")
+        require.Contains(t, streams[final+1].wire.String(), "CLIENT_TOOL_PERMISSION_DENIED")
+        require.NotContains(t, streams[final+1].wire.String(), `"finish_reason":"stop"`)
+        metered := []*fixtureStream{streams[2], streams[final]}
+        if serial {
+            require.True(t, streams[3].done())
+            require.NotContains(t, streams[3].wire.String(), `"usage":{`)
+        }
         for i, want := range nativeFixtureToolUsage() {
-            require.NotNil(t, streams[i+2].result)
-            usage := streams[i+2].result.Usage
+            require.NotNil(t, metered[i].result)
+            usage := metered[i].result.Usage
             require.Equal(t, want, [4]int{usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens})
-            require.Equal(t, 1, strings.Count(streams[i+2].wire.String(), `"usage":`)-strings.Count(streams[i+2].wire.String(), `"usage":null`))
+            require.Equal(t, 1, strings.Count(metered[i].wire.String(), `"usage":`)-strings.Count(metered[i].wire.String(), `"usage":null`))
         }
         if os.Getenv("NATIVE_SDK_RECEIPT_BILLING") == "1" {
-            assertSDKReceiptCharges(t, account, streams[2:4])
+            assertSDKReceiptCharges(t, account, metered)
         }
     } else {
         require.Len(t, upstream.seen, 3)
@@ -175,7 +185,7 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
     require.Equal(t, "system", gjson.GetBytes(upstream.seen[1], "messages.0.role").String())
     require.Equal(t, "fixture_tool", gjson.GetBytes(upstream.seen[2], "tools.0.function.name").String())
     if clientTools {
-        continuation := upstream.seen[3]
+        continuation := upstream.seen[final]
         history := gjson.GetBytes(continuation, "messages").Array()
         require.Equal(t, "tool", history[len(history)-1].Get("role").String())
         toolID := history[len(history)-1].Get("tool_call_id").String()
@@ -234,6 +244,9 @@ func nativeFixtureToolUsage() [][4]int {
     proposal := [4]int{12, 3, 4, 2}
     if os.Getenv("NATIVE_SDK_EAGER_TOOL_FIXTURE") == "1" {
         proposal = [4]int{10, 2, 3, 1}
+    }
+    if os.Getenv("NATIVE_DSH_SERIAL_TOOL_FIXTURE") == "1" {
+        proposal = [4]int{14, 3, 5, 2}
     }
     return [][4]int{proposal, {15, 2, 4, 1}}
 }

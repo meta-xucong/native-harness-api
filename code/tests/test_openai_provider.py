@@ -406,6 +406,66 @@ class ProviderTests(unittest.TestCase):
                 saved['result'] = task_result()['result']
                 self.assertEqual(self.call()[0], 200)
                 self.assertEqual(self.bridge.submissions, 1)
+
+    def test_serial_tool_batch_replays_intermediate_reply_and_only_runs_final_continuation(self):
+        binding = Binding('workbuddy-binding', 1, 'workbuddy-test', 'fixture-model')
+        service = replace(self.service, bindings={binding.model_alias: binding})
+        self.provider = OpenAIProvider({TOKEN: service}, mode='harness_local_trial', wait_seconds=2,
+                                       workbuddy_chat=True, workbuddy_client_tools=True)
+        original_submit = self.bridge.submit
+
+        def submit(value):
+            task = original_submit(value)
+            task['remote_task_id'] = 'task_' + str(self.bridge.submissions)*32
+            task['result']['model_evidence'] = {'selected': 'fixture-model', 'reported': 'fixture-model'}
+            if self.bridge.submissions == 1:
+                task['result'].update(output_blocks=[], client_tool_calls=[
+                    {'name':'lookup','arguments':{'n':n}} for n in (1, 2)])
+            self.bridge.records[value['origin_key']] = copy.deepcopy(task)
+            return task
+
+        self.bridge.submit = submit
+        first_user = {'role': 'user', 'content': 'two fixture results'}
+        body = {'model': binding.model_alias, 'messages': [first_user],
+                'tools': [{'type': 'function', 'function': {'name': 'lookup'}}], 'parallel_tool_calls':False}
+        first = self.call(body)[1]['choices'][0]['message']
+        first_id, = [tool['id'] for tool in first['tool_calls']]
+        self.assertEqual(first_id, 'call_native_task_'+'1'*32)
+        result_a = {'role':'tool','tool_call_id':first_id,'content':'A'}
+        middle = dict(body, messages=[first_user, first, result_a])
+        second_reply = self.call(middle, key=None)[1]
+        self.assertEqual(self.bridge.submissions, 1)
+        self.assertEqual(self.call(middle,key=None)[1], second_reply)
+        second = second_reply['choices'][0]['message']
+        second_id, = [tool['id'] for tool in second['tool_calls']]
+        self.assertEqual(second_id, first_id+'_2')
+        self.assertNotIn('usage',second_reply)
+        wire = self.stream(dict(middle,stream=True),key=None)
+        self.assertIn(second_id,wire)
+        self.assertIn('[DONE]',wire)
+        self.assertEqual(self.bridge.submissions, 1)
+        result_b = {'role':'tool','tool_call_id':second_id,'content':'B'}
+        skipped = dict(body,messages=[first_user,second,result_b])
+        self.error('CLIENT_TOOL_RESULT_MISMATCH',lambda: self.call(skipped,key=None))
+        final = dict(body,messages=[*middle['messages'],second,result_b])
+        answer = self.call(final,key=None)[1]
+        self.assertEqual(self.call(final,key=None)[1],answer)
+        self.assertEqual(self.bridge.submissions,2)
+
+    def test_confirmed_tool_error_terminates_transport_and_replay_returns_specific_http_error(self):
+        self.bridge.ready = False
+        self.bridge.pages = [page(('task_terminal', {'outcome':'failed','liveness':'stopped_confirmed'}),terminal=1)]
+        failed = {**task_result()['result'],'outcome':'failed','output_blocks':[],
+                  'code':'CLIENT_TOOL_PERMISSION_DENIED','tool_error_reason':'outside_tool_scope'}
+        self.bridge.terminal_result = failed
+        wire = self.stream()
+        self.assertIn('CLIENT_TOOL_PERMISSION_DENIED: outside_tool_scope',wire)
+        self.assertEqual(wire.count('[DONE]'),1)
+        self.assertNotIn('"finish_reason":"stop"',wire)
+        self.assertNotIn('"usage"',wire)
+        error = self.error('CLIENT_TOOL_PERMISSION_DENIED',lambda: self.call(dict(request(),stream=True)))
+        self.assertEqual((error.status,error.reason,error.accepted),(422,'outside_tool_scope',True))
+        self.assertEqual(self.bridge.submissions,1)
     def test_v2_delta_total_text_limit_fails_without_done(self):
         self.bridge.ready=False
         self.bridge.pages=[page(("text_delta",{"text":"x"*MAX_RESULT_BYTES}),

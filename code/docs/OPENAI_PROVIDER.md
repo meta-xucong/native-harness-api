@@ -85,9 +85,9 @@ Native 通过 WorkBuddy 官方 ACP 的 `session/new.mcpServers` 挂接本机临�
 
 固定 beta.16 也会在工具事件中使用 `DeferExecuteTool`，其 `rawInput` 为 `{toolName, params}`。同一调用 ID 的权限请求只包含内层参数。Native 只识别这个字段结构，并继续按该轮临时 MCP 服务的完整工具名和内层参数核对，外层调度工具本身不会取得权限。
 
-DSH 回传 `role: "tool"` 后，Native 以原模型、资源域、原调用 ID、函数名和参数核对已提交的工具提案。结果纳入后续 Native prompt，同一调用 ID 的相同续接内容复读同一个任务，改动内容返回冲突。Native 不执行 DSH 的函数。重复 MCP 提案共享一个结果，续接中的同名同参数提案不会再次发给 DSH。首次请求仍遵循普通 Sub2API 的观察和幂等边界，跨独立请求或客户端自行重跑无法保证去重。
+DSH 回传 `role: "tool"` 后，Native 以原模型、资源域、原调用 ID、函数名和参数核对已提交的工具提案。同轮独立授权的提案随原生终态入账，每轮最多八条。Provider 逐条交付，每条使用稳定 ID，单条和首条继续使用旧 ID 形状。前一条结果回传后，后续已入账的提案通过只读响应交付，无新任务和用量。最后一条结果回传时，整组结果及调用顺序经过核对后才开始模型续接。同一调用 ID 的相同完整续接复读同一个任务，改动内容返回冲突。重复 MCP 提案共享一个结果。Native 只交付提案，DSH 执行函数。首次请求仍遵循普通 Sub2API 的观察和幂等边界，跨独立请求或客户端自行重跑无法保证去重。
 
-当前每轮向 DSH 交接一个普通函数，后续可继续发起不同函数。支持 `auto`、`none`、`required` 和指定函数。多个不同提案、缺少目录证据、以及无法证明终态的交接各有明确状态。`strict: true`、非函数工具和非文本工具结果未纳入这一合同。工具定义和历史也受原请求大小上限约束。WorkBuddy 原有本机工具和审批沿用既有规则。
+支持 `auto`、`none`、`required` 和指定函数。已确认的工具失败沿用原代码，并在权限拒绝时附带约定原因。已发出 SSE 的请求先发送错误帧，再发送传输结束标记 `[DONE]`，避免网关把已知错误改写为断流，错误流没有成功结束原因或用量。复读已确认的工具失败返回 HTTP `422`。`strict: true`、非函数工具和非文本工具结果未纳入这一合同。工具定义和历史也受原请求大小上限约束。WorkBuddy 原有本机工具和审批沿用既有规则。
 
 固定 WorkBuddy Node 的 DeepSeek-V4.1-Flash、GLM-5.3-Flash 路由每个 Native 请求创建一个新会话。`usage_update._meta.usage` 的 `codebuddy.ai/messageId` 按会话和轮次关联完整 `agent_message` 上的 `codebuddy.ai/modelRequestId` 或其同值别名 `codebuddy.ai/llmMessageId`，从同一个模型请求取得 `responseModelId`。`agent_message.messageId` 是显示消息身份。按模型请求去重后，逐笔分项与同轮会话终态快照核对。
 
