@@ -1,9 +1,10 @@
 """Bounded, ordered native progress delivery, never terminal completion evidence.
 
 The reducer calls enqueue without network I/O. One worker publishes in order;
-only a durable Bridge acknowledgement accepts an event. No retries or inference
-restarts occur. Delivery failure makes the attempt uncertain even after native
-cleanup. Callers retain unfinished workers and never release that attempt slot.
+only a durable Bridge acknowledgement accepts an event. The publisher may recover
+a lost acknowledgement for the same event. Delivery failure makes the attempt
+uncertain even after native cleanup. Callers retain unfinished workers and never
+release that attempt slot or restart inference.
 """
 import json
 from collections import deque
