@@ -5,7 +5,7 @@ import sys
 import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from public_harness_login_protocol import LoginProtocol
+from public_harness_login_protocol import LoginProtocol, account_identity_digest
 from public_harness_catalog_protocol import CATALOG
 
 
@@ -51,15 +51,42 @@ class LoginTests(unittest.TestCase):
         protocol.receive(notify('product/updated', product()))
         self.assertEqual(protocol.summary()['failure_code'], 'product_changed')
 
-    def baseline(self, existing=False):
-        p=LoginProtocol();p.start()
+    def baseline(self, existing=False, *, renewal_digest=None):
+        p=LoginProtocol(renewal_digest=renewal_digest);p.start()
         p.receive(reply(1,dict(protocolVersion=1,serverInfo=dict(name='@genie/agent-harness',version='synthetic'),capabilities={},authMethods=CATALOG)))
-        p.receive(reply(2,product()));p.receive(reply(3,account(existing)));p.receive(reply(4,{'authenticated':existing}))
+        p.receive(reply(2,product()));p.receive(reply(3,account(existing)))
+        if not p.done:
+            p.receive(reply(4,{'authenticated':existing}))
         return p
 
     def login(self):
         p=self.baseline();out,_=p.intent(True)
         self.assertEqual(json.loads(out[0])['method'],'auth/login');return p
+
+    def test_renewal_is_explicit_and_requires_the_frozen_identity(self):
+        original = account_identity_digest(account(True)['account'])
+        protocol = self.baseline(True, renewal_digest=original)
+        self.assertEqual(protocol.next_action, 'confirm_login_intent')
+        self.assertFalse(protocol.login_sent)
+        self.assertEqual(json.loads(protocol.intent(True)[0][0])['method'], 'auth/login')
+        protocol.receive(reply(5, {}))
+        changed = account(True)
+        changed['account']['id'] = 'DIFFERENT_ACCOUNT'
+        self.assertEqual(protocol.receive(reply(6, changed)), ((), ()))
+        self.assertEqual(protocol.summary()['failure_code'], 'renewal_account_mismatch')
+        self.assertFalse(protocol.summary()['native_account_verified'])
+
+    def test_renewal_rejects_wrong_baseline_and_confirms_matching_result(self):
+        original = account_identity_digest(account(True)['account'])
+        wrong = self.baseline(True, renewal_digest='0' * 64)
+        self.assertEqual(wrong.summary()['failure_code'], 'renewal_account_mismatch')
+        self.assertFalse(wrong.login_sent)
+        protocol = self.baseline(True, renewal_digest=original)
+        protocol.intent(True)
+        _, events = self.settle(protocol, True)
+        self.assertEqual(events[0]['digest'], original)
+        protocol.confirm_identity(True)
+        self.assertTrue(protocol.summary()['native_account_verified'])
 
     def settle(self,p,authenticated):
         p.receive(reply(5,{}));p.receive(reply(6,account(authenticated)))

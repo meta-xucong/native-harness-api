@@ -78,8 +78,9 @@ def _notification_detail(method):
 
 class LoginProtocol:
     """Terminal states cannot restart. ACK, account presence and user identity are distinct."""
-    def __init__(self, *, product_version='5.9.3'):
+    def __init__(self, *, product_version='5.9.3', renewal_digest=None):
         self._product_version = product_version
+        self._renewal_digest = renewal_digest
         self.state = 'new'
         self.expected = None
         self.cancelled = False
@@ -276,6 +277,9 @@ class LoginProtocol:
             if not _account(result):
                 return self._stop('account_rejected')
             self.account_authenticated = result['state'] == 'authenticated'
+            if self.account_authenticated and self._renewal_digest is not None:
+                if account_identity_digest(result['account']) != self._renewal_digest:
+                    return self._stop('renewal_account_mismatch')
             events = ()
             if number == 6:
                 self._s['account_read_verified'] = True
@@ -304,8 +308,9 @@ class LoginProtocol:
             elif result['authenticated'] != self.account_authenticated:
                 return self._stop('status_mismatch')
             if number == 4:
-                self._s['baseline_verified'] = not self.account_authenticated
-                self.state = 'existing_account' if self.account_authenticated else 'awaiting_intent'
+                may_renew = self._renewal_digest is not None
+                self._s['baseline_verified'] = not self.account_authenticated or may_renew
+                self.state = 'existing_account' if self.account_authenticated and not may_renew else 'awaiting_intent'
             else:
                 self._s['auth_status_verified'] = True
                 if self.cancelled:
@@ -350,7 +355,7 @@ class LoginProtocol:
                 if not _account(params):
                     return self._stop('unexpected_notification', 'account_update')
                 self._s['account_updated_seen'] = True
-                if not self.login_sent and params['state'] == 'authenticated':
+                if not self.login_sent and params['state'] == 'authenticated' and self._renewal_digest is None:
                     self.state = 'existing_account'
                 # Updates never grant readiness or replace explicit read/status.
                 if self.state == 'awaiting_identity' or self.expected == 7:

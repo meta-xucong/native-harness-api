@@ -15,7 +15,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 import public_harness_login as login
 from public_harness_catalog_protocol import CATALOG
-from test_public_harness_login_protocol import product, account
+from test_public_harness_login_protocol import product, account, account_identity_digest
 
 
 def response(request, scenario='success', read_number=0):
@@ -96,6 +96,9 @@ class Profile:
         if self.bad:raise ValueError('PRIVATE_PROFILE_ERROR')
         return True
     def environment(self,node):return {}
+    def begin_login_renewal(self, digest):
+        assert self.state == 'authenticated_confirmed' and self.expected_account_digest == digest
+        self.record('login_started')
     def record(self,state,digest=None):self.records.append((state,digest));self.state=state
     @property
     def expected_account_digest(self):return self.records[-1][1] if self.records else None
@@ -111,6 +114,29 @@ class UI:
 
 
 class LoginSupervisorTests(unittest.TestCase):
+    def test_renewal_preserves_binding_and_does_not_send_login_after_refusal(self):
+        digest = account_identity_digest(account(True)['account'])
+        for approved in (True, False):
+            with self.subTest(approved=approved), tempfile.TemporaryDirectory() as temp:
+                profile = Profile(Path(temp))
+                profile.record('authenticated_confirmed', digest)
+                owner = Owner()
+                job = SimpleNamespace(spawn=lambda *_: owner)
+                ui = UI({'confirm_login_intent': approved})
+                assets = {'product_version': '5.9.3', 'host_node': Path('synthetic')}
+
+                def environment(*_, **__):
+                    self.assertEqual(profile.state, 'login_started')
+                    return {}
+
+                with patch.object(profile, 'environment', side_effect=environment):
+                    result = login.supervise(assets, profile, ui, command=['synthetic'], job_class=job,
+                                             renewal_digest=digest, timeout=1, cancel_grace=.1, cleanup_timeout=.1)
+                self.assertEqual(result['success'], approved)
+                self.assertEqual(result['protocol']['login_sent'], approved)
+                self.assertTrue(result['cleanup_complete'])
+                self.assertEqual(profile.records[-1], ('authenticated_confirmed', digest))
+
     def run_peer(self,owner=None,ui=None,**options):
         owner=owner or Owner();ui=ui or UI()
         with tempfile.TemporaryDirectory() as td:

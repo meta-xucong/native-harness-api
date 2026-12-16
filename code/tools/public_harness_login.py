@@ -144,12 +144,14 @@ class WindowsTTY:
 
 def supervise(assets, profile, ui, *, command=None, timeout=600, cancel_grace=10, cleanup_timeout=10,
               reconcile_timeout=30, reconcile_interval=2,
-              job_class=OwnedWindowsJob):
-    """Injected collaborators are test-only Python APIs, never CLI bypass options."""
+              job_class=OwnedWindowsJob, renewal_digest=None):
+    """Supervise one official sign-in, optionally renewing the frozen WorkBuddy identity."""
     for value, maximum in ((timeout, 600), (cancel_grace, 30), (cleanup_timeout, 15),
                            (reconcile_timeout, 30), (reconcile_interval, 2)):
         require(type(value) in (int, float) and math.isfinite(value) and 0 < value <= maximum)
-    protocol = LoginProtocol(product_version=assets['product_version']) if command is not None else LoginProtocol()
+    require(renewal_digest is None or command is not None)
+    protocol = (LoginProtocol(product_version=assets['product_version'], renewal_digest=renewal_digest)
+                if command is not None else LoginProtocol())
     result = dict(schema_version=1, success=False, failure_code='none', stdin_bytes=0,
                   stdout_bytes=0, stderr_bytes=0, stdin_closed=False, natural_exit_zero=False,
                   natural_job_empty=False, host_exited=False, owned_job_empty=False,
@@ -229,7 +231,10 @@ def supervise(assets, profile, ui, *, command=None, timeout=600, cancel_grace=10
             outgoing.put_nowait(None); closing = True
 
     try:
-        require(profile.state == 'fresh' and profile.verify() is True)
+        require(profile.state == ('fresh' if renewal_digest is None else 'authenticated_confirmed')
+                and profile.verify() is True)
+        if renewal_digest is not None:
+            profile.begin_login_renewal(renewal_digest)
         if command is None:
             env = profile.environment(assets['host_node'])
             command = [str(assets['executable']), '--stdio', '--strict-mcp-config',
@@ -237,7 +242,8 @@ def supervise(assets, profile, ui, *, command=None, timeout=600, cancel_grace=10
         else:
             env = profile.environment(assets['host_node'], node_runtime=True)
         # Durable intent precedes even the first native process attempt.
-        profile.record('login_started')
+        if renewal_digest is None:
+            profile.record('login_started')
         deadline = time.monotonic() + timeout
         owner = job_class.spawn(command, profile.root / 'workspace', env)
         for target, args in ((writer,(owner.stdin,)), (reader,('stdout',owner.stdout)), (reader,('stderr',owner.stderr))):
@@ -366,12 +372,19 @@ def supervise(assets, profile, ui, *, command=None, timeout=600, cancel_grace=10
                 verified = (protocol.state == 'verified' and identity_digest is not None and not late_frame
                             and not fault.is_set() and result['failure_code'] == 'none'
                             and result['natural_exit_zero'] and result['natural_job_empty'] and result['stdin_closed'])
+                if renewal_digest is not None:
+                    verified = (verified and identity_digest == renewal_digest
+                                and (protocol.summary()['login_ack'] or protocol.summary()['handoff_completed']))
+                preserve = renewal_digest is not None and not protocol.login_sent
                 terminal = ('authenticated_confirmed' if verified else
                             'cancelled_unauthenticated' if protocol.state == 'cancelled' else
                             'unauthenticated' if protocol.state == 'not_authenticated' else
                             'identity_rejected' if protocol.state == 'identity_rejected' else 'unknown_retained')
                 if profile.state == 'login_started':
-                    profile.record(terminal, identity_digest if verified else None)
+                    if preserve:
+                        profile.record('authenticated_confirmed', renewal_digest)
+                    else:
+                        profile.record(terminal, identity_digest if verified else None)
                     result['profile_recorded'] = True
                     require(profile.verify() is True)
                 result['success'] = result['native_account_verified'] = verified and result['profile_recorded']
