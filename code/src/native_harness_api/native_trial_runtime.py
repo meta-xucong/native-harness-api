@@ -19,7 +19,7 @@ from .node import Journal, NodePolicy, Runner
 from . import public_sfe_owned_session, supervised_acp_transport, workbuddy_node_session
 from .public_sfe_adapter import PublicSfeAdapter, WorkBuddyAssetRejected
 from .stage_timing import timed_stage, trace_enabled
-from .workbuddy_node_assets import PIPE_ADAPTER_ID
+from .workbuddy_node_assets import AGENT_ADAPTER_ID, PIPE_ADAPTER_ID
 from .workbuddy_chat import workbuddy_output_environment
 
 _QUARANTINED_PROFILES = []
@@ -163,6 +163,8 @@ class NativeTrialConfig(RuntimeConfig):
                 with timed_stage('workbuddy.profile_prepare'):
                     if self.workbuddy_node_adapter:
                         env = profile.begin_node_execution(assets['host_node'], before_mark=mark_execution)
+                        if self.workbuddy_node_adapter == AGENT_ADAPTER_ID:
+                            env['NATIVE_HARNESS_REQUIRE_PRODUCT_READY'] = '1'
                         trace_pipe = self.workbuddy_node_adapter == PIPE_ADAPTER_ID and trace_enabled()
                         if trace_pipe:
                             env['NATIVE_HARNESS_PIPE_TIMING'] = '1'

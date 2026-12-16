@@ -22,9 +22,19 @@ const requests = {
   'session/close': 'session.close',
 };
 
+const sdkSystemErrors = new Set(['EACCES', 'EPERM', 'ENOENT', 'EIO', 'EPIPE', 'ECONNRESET', 'ETIMEDOUT',
+  'ERR_MODULE_NOT_FOUND', 'ERR_INVALID_ARG_TYPE']);
+const productAuthRefreshFailed = 'Managed Product authentication refresh failed';
+const productStartupFailed = 'Managed Product startup failed';
+const productReadinessMessages = new Set([productAuthRefreshFailed, productStartupFailed]);
+
 function rpcError(error) {
-  return { code: Number.isInteger(error?.code) ? error.code : -32603,
-    message: 'WorkBuddy Client request failed' };
+  const code = error?.code;
+  const coded = Number.isSafeInteger(code);
+  const data = { 'native-harness/error-source': coded ? 'sdk_coded_error' : 'sdk_exception' };
+  if (sdkSystemErrors.has(code)) data['native-harness/system-code'] = code;
+  const safeMessage = code === -32002 && productReadinessMessages.has(error?.message);
+  return { code: coded ? code : -32603, message: safeMessage ? error.message : 'WorkBuddy Client request failed', data };
 }
 
 export async function relay({ createClient, endpoint, input, send, startupTiming, agentUsage }) {
@@ -164,8 +174,36 @@ function agentUsageChannel(child) {
   });
 }
 
+export function requireManagedProduct(readStatus, RpcError, notReady) {
+  return async function (params, context) {
+    const status = await readStatus.call(this, params, context);
+    if (!status.authenticated) return status;
+    try {
+      // The pinned SDK uses this same barrier at the start of session/new.
+      // Run it at the Native auth gate so a rejected credential never sends
+      // session/new and can use the existing proven pre-prompt stop path.
+      await this.prepareSessionRuntime(context.signal, context.connectionSignal);
+    } catch (error) {
+      if (context.signal.aborted || context.connectionSignal?.aborted) throw error;
+      const rejected = error?.message === 'Managed authentication operation failed'
+        || error?.data?.reason === 'credential_rejected';
+      throw new RpcError(notReady, rejected ? productAuthRefreshFailed : productStartupFailed);
+    }
+    return status;
+  };
+}
+
 async function serveMetered(launcher, args) {
-  const { subscribe } = await import(pathToFileURL(join(dirname(launcher), 'package', 'cli', 'server.mjs')));
+  const packageRoot = join(dirname(launcher), 'package');
+  if (process.env.NATIVE_HARNESS_REQUIRE_PRODUCT_READY === '1') {
+    const { CodeBuddyAuthRuntime } = await import(pathToFileURL(join(packageRoot, 'lib', 'runtime', 'codebuddy-auth.js')));
+    const { AgentHarnessJsonRpcError, AGENT_HARNESS_JSON_RPC_ERROR_CODES } = await import(
+      pathToFileURL(join(packageRoot, 'lib', 'server', 'errors.js')));
+    const prototype = CodeBuddyAuthRuntime.prototype;
+    prototype.readAuthStatus = requireManagedProduct(
+      prototype.readAuthStatus, AgentHarnessJsonRpcError, AGENT_HARNESS_JSON_RPC_ERROR_CODES.notReady);
+  }
+  const { subscribe } = await import(pathToFileURL(join(packageRoot, 'cli', 'server.mjs')));
   let active;
   process.on('message', async ({ id, operation, sessionId }) => {
     let batch = null;

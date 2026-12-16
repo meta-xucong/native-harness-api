@@ -61,6 +61,8 @@ Facade 只监听 `127.0.0.1:8790`。用 [Native 反代片段](../deploy/native-h
 
 在使用固定 WorkBuddy Node Harness 的部署上，可在 Native `facade.json` 的普通 OpenAI 入口设置 `"workbuddy_chat": true`。升级 Facade、Native Ledger 和本机 Node 后再启用。原来的 404token 用户 Key、Sub2API 普通 Provider、WorkBuddy 登录及模型别名继续使用。
 
+固定 AgentServer 执行路径在 `session/new` 前等待 WorkBuddy 自己的受管 Product 初始化。本地账号快照和凭据存在状态可用于显示登录信息。远端 Product 拒绝该凭据或官方刷新失败时，Native 在 `auth/status` 阶段返回脱敏分类，尚未创建会话或发送提示词。确认拥有的进程全部清理后，使用既有 `PRE_PROMPT_ABORTED` 回执收尾。已有任务仍按各自原授权和回执恢复。
+
 - `max_tokens` 和 `max_completion_tokens` 接受正整数。两个字段同时给出不同值会拒绝。原值冻结在 Native 任务摘要内，本机按官方 `CODEBUDDY_CODE_MAX_OUTPUT_TOKENS` 设置进程级上限。固定包把该值钳在 100000 内，并与模型上限取较小值。它约束 WorkBuddy 的底层模型请求，不能当作包含多次内部调用或推理在内的整轮精确 Token 和扣费上限。 [WorkBuddy 官方环境变量](https://www.workbuddy.cn/docs/cli/env-vars)
 - 有效上限相同时，常驻模式继续复用同一个宿主。改变有效上限时，确认原宿主清理后再启动新宿主，然后领单。无上限请求沿用之前的默认行为。
 - WorkBuddy 确认原轮次因上限停止、有文本且进程清理成功时，JSON 和 SSE 返回 `finish_reason: "length"`。SSE 完成后发 `[DONE]`。上限终止但无文本时返回明确问题，缺失终态或清理证据仍按原规则处理。

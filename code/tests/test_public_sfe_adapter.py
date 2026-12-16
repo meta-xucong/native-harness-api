@@ -80,6 +80,31 @@ class AdapterTests(unittest.TestCase):
    self.assertEqual(db.execute('SELECT result FROM evidence WHERE grant_id=?', ('oldg',)).fetchone(),
                     ('{"old":"result"}',))
   self.assertNotIn(b'private', a.db.read_bytes())
+ def test_session_creation_failure_records_cleanup_without_declaring_terminal(self):
+  proof = pre_prompt_timeout()
+  proof['session'].update(session_new_intent_issued=True, session_id_observed=False, first_failed_frame={
+      'kind': 'rpc_error', 'method': 'session/new', 'rpc_error_code': -32603,
+      'rpc_error_source': 'sdk_exception', 'rpc_system_code': 'PRIVATE',
+  })
+  def invoke(**kw):
+   self.calls += 1
+   return proof
+  adapter = self.adapter(invoke)
+  self.assertEqual(project_workbuddy_node_result(proof, 'native-model'), PENDING)
+  self.assertEqual(adapter.start(task(), G), PENDING)
+  self.assertEqual(self.adapter().reconcile(task(), G), PENDING)
+  self.assertEqual(self.calls, 1)
+  with closing(sqlite3.connect(adapter.db)) as db:
+   grant, first = db.execute('SELECT grant_id,first_failed_frame FROM protocol_diagnostics').fetchone()
+  self.assertEqual(grant, G['start_grant_id'])
+  self.assertEqual(json.loads(first), {
+      'kind': 'rpc_error', 'method': 'session/new', 'rpc_error_code': -32603,
+      'rpc_error_source': 'sdk_exception',
+      'pre_prompt_stop': {'prompt_intent_issued': False, 'session_new_intent_issued': True,
+                          'session_id_observed': False, 'session_close_acknowledged': False,
+                          'owned_cleanup_confirmed': True},
+  })
+  self.assertNotIn(b'PRIVATE', adapter.db.read_bytes())
  def test_outer_failure_is_saved_without_payload(self):
   def invoke(**kw):
    return {'fault': 'TURN_NOT_COMPLETED', 'session': {'first_failed_frame': {
@@ -152,3 +177,13 @@ class AdapterTests(unittest.TestCase):
     target = malformed if container is None else malformed[container]
     target[field] = value
     self.assertEqual(project_workbuddy_node_result(malformed, 'native-model'), PENDING)
+
+ def test_product_auth_gate_can_close_only_with_confirmed_owned_cleanup(self):
+  proof = pre_prompt_timeout()
+  proof['session']['first_failed_frame'] = {
+      'kind': 'rpc_error', 'method': 'auth/status', 'rpc_error_code': -32002,
+      'rpc_error_detail': 'managed_product_auth_refresh_failed',
+  }
+  self.assertEqual(project_workbuddy_node_result(proof, 'native-model')['code'], 'PRE_PROMPT_ABORTED')
+  proof['cleanup']['owned_job_empty'] = False
+  self.assertEqual(project_workbuddy_node_result(proof, 'native-model'), PENDING)

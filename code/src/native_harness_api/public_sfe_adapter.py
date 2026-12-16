@@ -39,6 +39,28 @@ def _owned_cleanup_confirmed(value):
                 ('host_exited', 'owned_job_empty', 'handles_closed', 'cleanup_complete', 'io_threads_stopped')))
 
 
+def _execution_diagnostic(value):
+    session = value.get('session') if type(value) is dict else None
+    if type(session) is not dict:
+        return None
+    diagnostic = safe_failed_frame(session.get('first_failed_frame'))
+    if diagnostic and diagnostic.get('kind') == 'rpc_error':
+        method = diagnostic.get('method')
+        product_gate = method == 'auth/status' and diagnostic.get('rpc_error_detail') in (
+            'managed_product_auth_refresh_failed', 'managed_product_not_ready')
+        opened = session.get('session_new_intent_issued')
+        if (method == 'session/new' or product_gate) and session.get('prompt_intent_issued') is False and type(opened) is bool:
+            diagnostic['pre_prompt_stop'] = {
+                'prompt_intent_issued': False,
+                'session_new_intent_issued': opened,
+                'owned_cleanup_confirmed': _owned_cleanup_confirmed(value),
+            }
+            for field in ('session_id_observed', 'session_close_acknowledged'):
+                if type(session.get(field)) is bool:
+                    diagnostic['pre_prompt_stop'][field] = session[field]
+    return diagnostic
+
+
 def project_workbuddy_node_result(value, model):
     """Project a known pre-prompt stop from this owned invocation's full evidence."""
     if (type(value) is dict and value.get('fault') == 'TURN_NOT_COMPLETED'
@@ -219,9 +241,7 @@ class DurableNativeAdapter:
                             evidence['client_tool_error'] = 'CLIENT_TOOL_HANDOFF_MISSING'
                     elif turn.get('terminal_reason') == 'max_tokens' and (proposal is not None or handoff.required):
                         evidence['client_tool_error'] = 'CLIENT_TOOL_HANDOFF_INCOMPLETE'
-            session = evidence.get('session') if type(evidence) is dict else None
-            if type(session) is dict:
-                diagnostic = safe_failed_frame(session.get('first_failed_frame'))
+            diagnostic = _execution_diagnostic(evidence)
             result = projector(evidence, model)
         except WorkBuddyAssetRejected as error:
             # The invocation stopped inside asset verification and released its
