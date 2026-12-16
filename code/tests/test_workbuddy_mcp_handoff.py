@@ -57,6 +57,21 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.call(2.0)['isError'])
         self.assertIsNone(self.handoff.seal()[0])
 
+    def test_only_text_before_the_first_mcp_reply_is_public(self):
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted):
+                self.setUp()
+                frames = []
+                self.handoff.publish_preview({'type': 'text_delta', 'text': 'Public'}, frames.append)
+                if accepted:
+                    self.request_mcp('tools/list')
+                    self.handoff.arm()
+                self.assertEqual(self.call(2)['isError'], not accepted)
+                self.handoff.publish_preview({'type': 'text_snapshot', 'text': 'Private'}, frames.append)
+                self.handoff.publish_preview({'type': 'native_status', 'state': 'idle'}, frames.append)
+                self.assertEqual(frames, [{'type': 'text_delta', 'text': 'Public', 'client_visible': True},
+                                          {'type': 'native_status', 'state': 'idle'}])
+
     def test_wrong_credential_cannot_capture_or_list(self):
         self.headers.replace_header('Authorization', 'Bearer wrong-token')
         with self.assertRaises(ChannelError) as error:

@@ -16,6 +16,7 @@ Node 只发布经官方 prompt ACK 归属核验后的 root 消息投影：
 - `text_delta {text}`（内部事件上传 v2）：仅表示新增的 root 文本，按序直接追加。
 - `text_snapshot {text}`：**替换**全部已显示的 root 文本，可缩短、覆盖或清空。
   并非 append，不可把每次快照再次拼接。消息更正是事实，不是失败重生成。
+- v2 文本事件可携带 `client_visible: true`。带客户端工具的 Node 只标记并发布首次 MCP 回复前的文本预览。旧工具任务的无标记文本继续等待权威终态。v1 快照读取保持原字段。
 - `native_status {state, stop_reason?}`：running / requires_action / idle / unknown。
   stop_reason 为 end_turn / refusal / cancelled / `_codebuddy.ai/error`。
   idle、end_turn 或本地连接断开都不单独证明任务已完成/进程已退出。
@@ -91,5 +92,6 @@ WorkBuddy 执行预算默认 2400 秒（40 分钟），上限 3600 秒。等待�
 上游 SFE 与 Facade 事件游标都有限速率；正常流式内容会分批及时到达，但不是逐个 ACP 帧
 原样转发，也不能保证任意速率的持续流。
 单次 HTTP 写最多5秒且不超过总/请求deadline。断开只停止观察，不取消原生任务。
+标准 Provider 读到持久状态为 `unknown` 时立即返回 `EXECUTION_UNCERTAIN`，保留原任务的恢复身份和槽位。关联到原轮次的 ACP v2 `idle / error` 可确认前台失败；Native 仍独立核对会话关闭回执和进程清理。
 审批等待、unknown活性可通过状态事件及时看到；本流不替用户审批或宣称已停止。
 反向代理必须禁用缓冲并支持SSE；不支持有界流写的transport拒绝准入。

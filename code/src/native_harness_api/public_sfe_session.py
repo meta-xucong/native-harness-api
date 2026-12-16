@@ -12,7 +12,7 @@ import hashlib
 import math
 import re
 import time
-from .beta15_reducer import ContractError, REQUEST_ID, ROOT_ID, SUBAGENT, check, snapshot
+from .beta15_reducer import ContractError, REQUEST_ID, ROOT_ID, SUBAGENT, TURN_STOP_REASONS, WORK_STATES, check, snapshot
 from .beta15_session import FrameDecodeError, SessionCoordinator, decode_frame
 from .beta16_events import Beta16EventProjector, ProjectionError
 from .usage_evidence import UsageEvidence
@@ -88,6 +88,15 @@ def safe_failed_frame(value):
             result['update_stage'] = stage
             kind = value.get('update_type')
             result['update_type'] = kind if kind in _SESSION_UPDATE_TYPES else 'other'
+            state = value.get('state_update')
+            if kind == 'state_update' and isinstance(state, dict):
+                result['state_update'] = {
+                    'state': state['state'] if state.get('state') in (*WORK_STATES, 'missing') else 'other',
+                    'stop_reason': (state['stop_reason'] if state.get('stop_reason') in (*TURN_STOP_REASONS, 'missing')
+                                    else 'other'),
+                    'has_request_id': state.get('has_request_id') is True,
+                    'after_terminal': state.get('after_terminal') is True,
+                }
     return result
 
 
@@ -366,7 +375,8 @@ class PublicSfeSession:
                         if self.coordinator.fault == 'TURN_INDETERMINATE' and reducer.fault != 'INVALID_ACK':
                             return self._fail_frame('invalid_notification', 'session/update',
                                                     update_stage='turn_reducer',
-                                                    update_type=reducer.failed_update_kind)
+                                                    update_type=reducer.failed_update_kind,
+                                                    state_update=reducer.failed_state_update)
                     return self._fail_frame(kind, method)
                 return self.poll_tool_permission() if method == 'session/prompt' else ()
             check(not self.failure_code and self.tick())
@@ -455,8 +465,10 @@ class PublicSfeSession:
             self.coordinator.update(projected)
             if self.coordinator.fault:
                 stage = 'turn_reducer' if self.coordinator.fault == 'TURN_INDETERMINATE' else 'coordinator'
+                reducer = self.coordinator.reducer
                 return self._fail_frame('invalid_notification', v['method'], update_stage=stage,
-                                        update_type=update_type)
+                                        update_type=update_type,
+                                        state_update=reducer.failed_state_update if reducer is not None else None)
             if self.mcp_handoff and self.coordinator.phase == 'running':
                 self._remember_tool_call(projected)
         return self.poll_tool_permission()

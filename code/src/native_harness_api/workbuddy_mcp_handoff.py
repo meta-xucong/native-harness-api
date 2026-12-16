@@ -25,6 +25,7 @@ class MCPHandoff:
         self.proposal = None
         self.conflict = False
         self.catalog_listed = False
+        self.tool_reply_started = False
         self.arm_enabled = False
         self.host = None
 
@@ -70,6 +71,14 @@ class MCPHandoff:
             self.arm_enabled = False
             return self.proposal, self.conflict, self.catalog_listed
 
+    def publish_preview(self, event, publish):
+        if event['type'] not in ('text_delta', 'text_snapshot'):
+            return publish(event)
+        with self.lock:
+            if self.tool_reply_started:
+                return True
+        return publish({**event, 'client_visible': True})
+
     def handle(self, method, path, headers, body):
         if not hmac.compare_digest(bearer(headers), self.token):
             raise ChannelError('UNAUTHORIZED', 401)
@@ -110,6 +119,8 @@ class MCPHandoff:
     def _receive(self, params):
         proposal = {'name': params.get('name'), 'arguments': params.get('arguments', {})}
         with self.lock:
+            # Both the accepted and rejected MCP replies can be echoed by the model.
+            self.tool_reply_started = True
             accepted = (self.arm_enabled and self.catalog_listed
                         and (not self.permission_requested or self.approved_call is not None)
                         and allow_client_tools(self.request, proposal))

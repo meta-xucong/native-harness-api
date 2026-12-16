@@ -2,7 +2,7 @@
 from __future__ import annotations
 import json
 from typing import Annotated, Literal
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError, model_validator
 
 SCHEMA_V1 = 'native-events-v1'
 SCHEMA_V2 = 'native-events-v2'
@@ -22,6 +22,7 @@ class Strict(BaseModel):
 class TextSnapshot(Strict):
     type: Literal['text_snapshot']
     text: StrictStr
+    client_visible: StrictBool | None = None
     @model_validator(mode='after')
     def bounded(self):
         if len(self.text.encode('utf-8')) > MAX_TEXT_BYTES:
@@ -31,6 +32,7 @@ class TextSnapshot(Strict):
 class TextDelta(Strict):
     type: Literal['text_delta']
     text: StrictStr
+    client_visible: StrictBool | None = None
     @model_validator(mode='after')
     def bounded(self):
         if not self.text or len(self.text.encode('utf-8')) > MAX_TEXT_BYTES:
@@ -58,6 +60,9 @@ class EventSubmission(Strict):
         from .ledger_contract import canonical
         if isinstance(self.event, TextDelta) and self.event_schema_version != 2:
             raise ValueError('Delta requires event schema v2')
+        if isinstance(self.event, (TextSnapshot, TextDelta)) and 'client_visible' in self.event.model_fields_set:
+            if self.event.client_visible is not True or self.event_schema_version != 2:
+                raise ValueError('Client-visible text requires event schema v2')
         if len(canonical(self.model_dump(exclude_none=True)).encode('utf-8')) > MAX_EVENT_WIRE_BYTES:
             raise ValueError('Event wire limit')
         return self
@@ -203,6 +208,8 @@ class HarnessEventsMixin:
             for row in rows:
                 if row['type']=='task_terminal' and page['events']:break
                 event={'seq':row['seq'],'type':row['type'],'data':json.loads(row['data'])}
+                if format == 'v1' and event['type'] == 'text_snapshot':
+                    event['data'].pop('client_visible', None)
                 if event['seq']!=page['next_cursor']+1:_fail('event_history_incomplete',409)
                 candidate=dict(page,events=page['events']+[event],next_cursor=event['seq'],has_more=event['seq']<latest)
                 if len(canonical(candidate).encode('utf-8'))>MAX_PAGE_BYTES:

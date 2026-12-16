@@ -94,11 +94,13 @@ def project_result(value, model):
         return dict(PENDING)
     outcome = turn.get('outcome')
     reasons = {'succeeded': ('end_turn', 'refusal', 'max_tokens'),
-               'failed': ('_codebuddy.ai/error', 'max_tokens'), 'cancelled': ('cancelled',)}
+               'failed': ('error', '_codebuddy.ai/error', 'max_tokens'), 'cancelled': ('cancelled',)}
     if (type(outcome) is not str or outcome not in reasons or turn.get('terminal_reason') not in reasons[outcome]
             or value.get('outcome') != outcome or session.get('outcome') != outcome):
         return dict(PENDING)
     if not _owned_cleanup_confirmed(value):
+        return dict(PENDING)
+    if turn['terminal_reason'] == 'error' and session.get('session_close_acknowledged') is not True:
         return dict(PENDING)
     proposal, tool_error = value.get('client_tool_call'), value.get('client_tool_error')
     if proposal is not None or tool_error is not None:
@@ -226,6 +228,8 @@ class DurableNativeAdapter:
                 evidence = invoke(model_id=model, messages=request['messages'], **options)
             else:
                 with MCPHandoff(request, tool_contract).serve() as handoff:
+                    if pump is not None:
+                        options['on_event'] = lambda event: handoff.publish_preview(event, pump.enqueue)
                     evidence = invoke(model_id=model, messages=request['messages'], mcp_handoff=handoff, **options)
                     proposal, conflict, listed = handoff.seal()
                 if type(evidence) is dict:

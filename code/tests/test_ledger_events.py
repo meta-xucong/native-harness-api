@@ -65,6 +65,16 @@ class NativeLedgerEventFormatTests(unittest.TestCase):
             'claim_id':claim,'start_grant_id':grant,'event_seq':seq,'event_schema_version':version,
             'event':{'type':kind,'text':text}})
 
+    def test_client_preview_is_durable_in_v2_and_v1_snapshots_keep_the_old_shape(self):
+        task, claim, grant = self.started_task('tool-preview')
+        payload = {'claim_id': claim, 'start_grant_id': grant, 'event_seq': 1, 'event_schema_version': 2,
+                   'event': {'type': 'text_snapshot', 'text': 'public', 'client_visible': True}}
+        self.ledger.report_harness_event(self.scope, task, 'node', 'executor', payload)
+        page = self.ledger.harness_events(self.scope, task, format='v2')
+        self.assertEqual(page['events'][-1]['data'], {'text': 'public', 'client_visible': True})
+        legacy = self.ledger.harness_events(self.scope, task, format='v1')
+        self.assertEqual(legacy['events'][-1]['data'], {'text': 'public'})
+
     def test_asset_rejection_releases_slot_with_original_grant_even_after_lost_ack(self):
         root = Path(self.temp.name)
         binding = Binding(**self.binding.wire())

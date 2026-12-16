@@ -6,6 +6,7 @@ import http.client
 import json
 import unittest
 import threading
+from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 from native_harness_api.contracts import MAX_RESULT_BYTES, Binding
@@ -339,6 +340,72 @@ class ProviderTests(unittest.TestCase):
         self.assertIn('"content":"feedback"',second)
         self.assertNotIn('[DONE]',first);self.assertNotIn('[DONE]',second)
         frames.close()
+
+    def test_tool_preview_is_early_and_tool_call_waits_for_terminal(self):
+        binding = Binding('workbuddy-binding', 1, 'workbuddy-test', 'fixture-model')
+        service = replace(self.service, bindings={binding.model_alias: binding})
+        self.provider = OpenAIProvider({TOKEN: service}, mode='harness_local_trial', wait_seconds=2,
+                                       workbuddy_chat=True, workbuddy_client_tools=True)
+        self.bridge.ready = False
+        submit = self.bridge.submit
+
+        def submit_native(value):
+            task = {**submit(value), 'remote_task_id': 'task_' + 'a' * 32}
+            self.bridge.records[value['origin_key']] = copy.deepcopy(task)
+            return task
+
+        self.bridge.submit = submit_native
+        self.bridge.terminal_result = {**task_result()['result'], 'output_blocks': [],
+                                       'model_evidence': {'selected': 'fixture-model', 'reported': 'fixture-model'},
+                                       'client_tool_call': {'name': 'lookup', 'arguments': {}}}
+        self.bridge.pages = [page(('text_delta', {'text': 'Visible preamble', 'client_visible': True}), more=True),
+                             page(('text_delta', {'text': 'Legacy internal reply'}), start=2, more=True),
+                             page(('task_terminal', {'outcome': 'succeeded', 'liveness': 'stopped_confirmed'}),
+                                  start=3, terminal=3)]
+        _, stream, _ = self.call({'model': binding.model_alias, 'messages': request()['messages'], 'stream': True,
+                                  'tools': [{'type': 'function', 'function': {'name': 'lookup'}}]})
+        frames = iter(stream.frames)
+        next(frames)
+        self.assertIn(b'Visible preamble', next(frames))
+        self.assertEqual(len(self.bridge.pages), 2)
+        remaining = b''.join(frames)
+        self.assertNotIn(b'Legacy internal reply', remaining)
+        payloads = [json.loads(line[6:]) for line in remaining.splitlines()
+                    if line.startswith(b'data: {')]
+        calls = [call for payload in payloads for choice in payload['choices']
+                 for call in choice['delta'].get('tool_calls', [])]
+        self.assertEqual([call['function']['name'] for call in calls], ['lookup'])
+        self.assertEqual(remaining.count(b'[DONE]'), 1)
+
+    def test_unknown_task_stops_waiting_and_can_be_observed_again_without_submission(self):
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                self.setUp()
+                self.provider.wait_seconds = 2700
+                self.bridge.ready = False
+                read_task = self.bridge.task
+
+                def unknown(task_id):
+                    record = read_task(task_id)
+                    record['liveness'] = 'unknown'
+                    return record
+
+                self.bridge.task = unknown
+                self.bridge.pages = [page(('text_delta', {'text': 'Already received'}))]
+                with patch('native_harness_api.openai_provider.time.sleep', side_effect=[None]) as sleep:
+                    if streaming:
+                        wire = self.stream()
+                        self.assertIn('Already received', wire)
+                        self.assertIn('EXECUTION_UNCERTAIN', wire)
+                        self.assertNotIn('[DONE]', wire)
+                    else:
+                        error = self.error('EXECUTION_UNCERTAIN', self.call)
+                        self.assertTrue(error.accepted)
+                    sleep.assert_called_once()
+                saved = next(iter(self.bridge.records.values()))
+                saved['result'] = task_result()['result']
+                self.assertEqual(self.call()[0], 200)
+                self.assertEqual(self.bridge.submissions, 1)
     def test_v2_delta_total_text_limit_fails_without_done(self):
         self.bridge.ready=False
         self.bridge.pages=[page(("text_delta",{"text":"x"*MAX_RESULT_BYTES}),

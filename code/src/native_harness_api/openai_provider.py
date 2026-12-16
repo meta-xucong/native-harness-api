@@ -252,10 +252,11 @@ class OpenAIProvider:
             raise ChannelError("BRIDGE_BINDING_MISMATCH", 409, accepted=True)
 
     def _pause(self, task, deadline):
+        if task.get("liveness") == "unknown":
+            raise ChannelError("EXECUTION_UNCERTAIN", 409, accepted=True)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            code = ("APPROVAL_PENDING" if task.get("liveness") == "waiting_approval" else
-                    "EXECUTION_UNCERTAIN" if task.get("liveness") == "unknown" else "TASK_WAIT_TIMEOUT")
+            code = "APPROVAL_PENDING" if task.get("liveness") == "waiting_approval" else "TASK_WAIT_TIMEOUT"
             raise ChannelError(code, 409, accepted=True)
         time.sleep(min(self.poll_seconds, remaining))
 
@@ -312,7 +313,8 @@ class OpenAIProvider:
                     final = None
                     for event in page["events"]:
                         kind, data = event["type"], event["data"]
-                        if client_tools and kind in ("text_snapshot", "text_delta"):
+                        if (client_tools and kind in ("text_snapshot", "text_delta")
+                                and data.get("client_visible") is not True):
                             frame = heartbeat()
                             if frame:
                                 yield frame
@@ -348,9 +350,10 @@ class OpenAIProvider:
                     message = final["choices"][0]["message"]
                     if message.get('tool_calls'):
                         yield chunk({'tool_calls': [{'index': 0, **message['tool_calls'][0]}]})
-                    delta = suffix(message["content"] or "")
-                    if delta:
-                        yield chunk({"content": delta})
+                    else:
+                        delta = suffix(message["content"] or "")
+                        if delta:
+                            yield chunk({"content": delta})
                     if message.get("refusal"):
                         yield chunk({"refusal": message["refusal"]})
                     yield chunk({}, final["choices"][0]["finish_reason"])

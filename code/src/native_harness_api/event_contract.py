@@ -52,13 +52,12 @@ def project_events(page, task, identity, request_digest, frozen_binding, bridge,
             invalid()
         seen = event["seq"]
         kind, data = event["type"], event["data"]
-        if kind == "text_snapshot":
-            if set(data) != {"text"} or not isinstance(data["text"], str) or len(data["text"].encode()) > MAX_RESULT_BYTES:
-                invalid()
-        elif kind == "text_delta":
-            if (page["schema_version"] != SCHEMA_V2 or set(data) != {"text"}
-                    or not isinstance(data["text"], str) or not data["text"]
-                    or len(data["text"].encode()) > MAX_RESULT_BYTES):
+        if kind in ("text_snapshot", "text_delta"):
+            v2 = page["schema_version"] == SCHEMA_V2
+            if (not {"text"} <= set(data) <= {"text", "client_visible"}
+                    or ("client_visible" in data and (not v2 or data["client_visible"] is not True))
+                    or not isinstance(data["text"], str) or len(data["text"].encode()) > MAX_RESULT_BYTES
+                    or (kind == "text_delta" and (not v2 or not data["text"]))):
                 invalid()
         elif kind == "native_status":
             if (not {"state"} <= set(data) or not set(data) <= {"state", "stop_reason"}

@@ -131,6 +131,20 @@ class AdapterTests(unittest.TestCase):
   for outcome,reason in [('succeeded','refusal'),('cancelled','cancelled'),('failed','_codebuddy.ai/error')]:
    v=success();v['outcome']=v['session']['outcome']=v['session']['turn']['outcome']=outcome;v['session']['turn']['terminal_reason']=reason;r=project_result(v,'m');self.assertEqual(r['outcome'],outcome)
    if reason=='refusal':self.assertEqual(r['output_blocks'][0]['type'],'refusal')
+
+ def test_acp_error_needs_both_close_ack_and_owned_cleanup(self):
+  evidence=success()
+  session=evidence['session']
+  session['turn'].update(outcome='failed', terminal_reason='error')
+  session['outcome']=evidence['outcome']='failed'
+  self.assertEqual(project_workbuddy_node_result(evidence, 'm'), PENDING)
+  session['session_close_acknowledged']=True
+  result=project_workbuddy_node_result(evidence, 'm')
+  self.assertEqual((result['outcome'], result['liveness'], result['output_blocks']),
+                   ('failed', 'stopped_confirmed', []))
+  evidence['cleanup']['owned_job_empty']=False
+  self.assertEqual(project_workbuddy_node_result(evidence, 'm'), PENDING)
+
  def test_missing_root(self):
   with self.assertRaises((ValueError,FileNotFoundError)):PublicSfeAdapter(self.root/'missing',binding=B,invoke=self.invoke)
  def test_result_copy(self):
