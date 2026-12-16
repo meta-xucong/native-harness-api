@@ -104,10 +104,14 @@ DSH 回传 `role: "tool"` 后，Native 以原模型、资源域、原调用 ID�
 **原生 Sub2API普通raw CC不透传 Idempotency-Key。** 因而每次上游HTTP尝试都是新operation，包括网关/SDK重试。Bridge只保证同operation恢复，不保证整条普通网关路径exactly-once。相同prompt不能被偷偷合并。
 
 - Provider自身不重试提交、不切渠道，不新增执行队列。
-- HTTP409只是已受理/观察冲突语义。常见OpenAI SDK也会自动重试409，应显式设`max_retries=0`；这仍不能控制网关的全部failover/网络行为。
+- `HTTP 409` 可表示受理前拒忙，也可表示已受理任务的观察冲突。直接调用 Provider 时查看 `X-Native-Accepted`。常见 OpenAI SDK 会自动重试 409，应显式设 `max_retries=0`。
 - 观察超时/断线不会取消已接收任务。经原生Sub2API失败后，**不要认为重发就会恢复同一任务**；未决时先检查本机/Bridge状态，不能换key或删journal“解锁”。
 - 直接访问Provider且保留同一Idempotency-Key时，stream/user/include_usage不影响执行摘要，可改stream=false读取原任务最终结果；换正文/model会409。节点离线、当前binding下线或准入关闭不阻断已完成任务回放。结果过期410，不重新生成。
 - 直接流只读重放可携带`Last-Event-ID:0`及同key；缺任务不创建。正游标不支持。普通Sub2API不提供这个端到端恢复保证。
+
+## 单槽忙时响应
+
+新请求遇到 Native 的单个执行槽已被占用，或在进入账本前遇到 Provider 的源端访问冲突时，返回 HTTP `409`、`PROVIDER_BUSY` 和 `X-Native-Accepted: false`。该请求没有生成新任务。正在运行的任务可继续输出和提交结果。节点实际不可用时继续返回 `503`。
 
 ## 许可与未验证项
 

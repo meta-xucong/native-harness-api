@@ -186,6 +186,10 @@ class OpenAIProvider:
                 task = self._call_bridge(service.bridge.submit, envelope(identity, request, binding, service.bridge.ledger_instance))
             except ChannelError as error:
                 if error.accepted is False:
+                    # This conflict belongs to the request, not the upstream account.
+                    # A 429 makes some OpenAI gateways cool down the whole provider.
+                    if (error.code, error.status) == ("queue_capacity", 429):
+                        raise ChannelError("PROVIDER_BUSY", 409, accepted=False) from None
                     raise
                 raise ChannelError("EXECUTION_UNCERTAIN", 409, accepted=True) from None
             checked_task(task, identity, request_digest, service.bridge.ledger_instance)
@@ -232,7 +236,7 @@ class OpenAIProvider:
         # One source call leaves the Bridge's other bounded slot for the Node.
         # Refuse contention immediately: no waiter queue, retry or execution slot.
         if not self._bridge_io.acquire(blocking=False):
-            raise ChannelError("PROVIDER_BUSY", 503)
+            raise ChannelError("PROVIDER_BUSY", 409, accepted=False)
         try:
             return method(*args)
         finally:

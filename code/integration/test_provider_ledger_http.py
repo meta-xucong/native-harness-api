@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from native_harness_api.adapters import FakeHarness
 from native_harness_api.bridge_client import BridgeClient, NodeClient
-from native_harness_api.contracts import Binding
+from native_harness_api.contracts import Binding, digest
 from native_harness_api.facade import Service
 from native_harness_api.ledger_contract import HarnessConfig, HarnessBinding
 from native_harness_api.ledger_http import LedgerHTTP
@@ -114,7 +114,7 @@ class OpenAIProviderLedgerTests(unittest.TestCase):
                     others = [pool.submit(self.read, 'concurrent') for _ in range(3)]
                     for future in others:
                         status, body = future.result(timeout=3)
-                        self.assertEqual(status, 503)
+                        self.assertEqual(status, 409)
                         self.assertEqual(body['error']['code'], 'PROVIDER_BUSY')
                     release.set()
                     self.assertEqual(first.result(timeout=5)[0], 200)
@@ -123,6 +123,41 @@ class OpenAIProviderLedgerTests(unittest.TestCase):
         self.assertEqual(self.fake.start_count, 1)
         self.assertEqual(self.read('concurrent')[0], 200)
         self.assertEqual(self.fake.start_count, 1)
+
+    def test_occupied_slot_is_a_conflict_while_busy_or_available(self):
+        release = threading.Event()
+        stream = self.provider._stream
+
+        def paused_observation(*args):
+            frames = stream(*args)
+            yield next(frames)
+            if not release.wait(5):
+                raise AssertionError('original observation was not released')
+            yield from frames
+
+        with patch.object(self.provider, '_stream', paused_observation):
+            connection, response = self.send('occupied', stream=True)
+            try:
+                self.assertEqual(response.status, 200)
+                self.assertIn(b'"role":"assistant"', response.readline())
+                for state in ('busy', 'available'):
+                    with self.subTest(state=state):
+                        self.runner.client.heartbeat(state, [digest(self.binding.wire())])
+                        status, body = self.read('rejected-' + state)
+                        self.assertEqual(status, 409)
+                        self.assertEqual(body['error']['code'], 'PROVIDER_BUSY')
+                self.assertEqual(self.fake.start_count, 0)
+                with self.pumping():
+                    release.set()
+                    self.assertTrue(response.read().endswith(b'data: [DONE]\n\n'))
+                self.assertEqual(self.fake.start_count, 1)
+                with self.pumping():
+                    self.assertEqual(self.read('next')[0], 200)
+                self.assertEqual(self.fake.start_count, 2)
+            finally:
+                release.set()
+                response.close()
+                connection.close()
 
     def test_bearer_without_private_headers_executes(self):
         with self.pumping():

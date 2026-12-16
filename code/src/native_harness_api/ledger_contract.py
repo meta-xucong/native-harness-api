@@ -452,12 +452,12 @@ class HarnessMixin(HarnessEventsMixin):
             heartbeat = con.execute('SELECT * FROM harness_heartbeats WHERE source=? AND workspace=? AND node=? AND executor=?',
                                    (source, workspace, config.node_id, config.executor_instance)).fetchone()
             self._harness_node(con, scope, config.node_id, config.executor_instance)
+            # A working Node may report itself busy while the only execution slot is occupied.
+            if self._active_task_count(con) > 0:
+                _fail('queue_capacity', 429)
             if (heartbeat is None or not 0 <= self.clock() - heartbeat['seen'] < 90
                     or heartbeat['state'] != 'available' or fingerprint not in json.loads(heartbeat['bindings'])):
                 _fail('node_unavailable', 503)
-            # A single Native execution slot also bounds admission.
-            if self._active_task_count(con) > 0:
-                _fail('queue_capacity', 429)
             count = con.execute('SELECT count(*) FROM harness_tasks').fetchone()[0]
             used = con.execute('SELECT COALESCE(SUM(length(CAST(result AS BLOB))),0) FROM harness_tasks').fetchone()[0]
             if count >= config.max_records or used + MAX_RESULT_WIRE_BYTES > config.max_result_storage_bytes:

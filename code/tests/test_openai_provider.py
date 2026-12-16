@@ -87,8 +87,8 @@ class ProviderTests(unittest.TestCase):
                 for future in others:
                     with self.assertRaises(ChannelError) as caught:
                         future.result(timeout=2)
-                    self.assertEqual((caught.exception.code, caught.exception.status),
-                                     ("PROVIDER_BUSY", 503))
+                    self.assertEqual((caught.exception.code, caught.exception.status, caught.exception.accepted),
+                                     ("PROVIDER_BUSY", 409, False))
                 self.assertEqual(self.bridge.submissions, 0)
             finally:
                 release.set()
@@ -114,7 +114,7 @@ class ProviderTests(unittest.TestCase):
             first = pool.submit(self.stream)
             try:
                 self.assertTrue(entered.wait(5))
-                self.assertEqual(self.error("PROVIDER_BUSY", self.call).status, 503)
+                self.assertEqual(self.error("PROVIDER_BUSY", self.call).status, 409)
             finally:
                 release.set()
             self.assertIn("data: [DONE]", first.result(timeout=5))
