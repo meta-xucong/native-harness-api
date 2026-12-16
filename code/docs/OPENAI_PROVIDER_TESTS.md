@@ -110,4 +110,4 @@ Windows本机执行：本云不可运行，相应60项skip，须看精确提交C
 
 把生成的 `sdk-tool-receipts.json` 传给 `integration/run_native_provider_chain.py --client-tools --sdk-tool-receipts <回执文件>`，其余参数沿用原版 Sub2API、原版 DSH 的隔离串联。SDK 回执经测试夹具回放给 Native，分别检查任务账本、DSH 显示和两段 SSE 终止。使用原版 Sub2API 的 `RecordUsage` 及内存账户存储，按固定的虚构四档单价核对每笔扣费。
 
-改用 `--client-tools --agentserver-sdk <SDK 根目录> --agentserver-product <Product 文件>` 可以运行直接采集验收。合成账号通过官方外部 provision 创建，测试入口按 Native 的托管读回形状提供该合成身份。官方 Harness 负责两段工具会话，Native relay 和 AgentServer 观察器在执行时把回执送进 Node。首段通过新版 `ToolSearch`、`DeferExecuteTool` 完成工具提案，续接读取 DSH 回传的 `42`。标题调用属于独立会话，四笔前台模型请求 ID 和回环 HTTP ID 逐笔相等。逻辑账本和 journal 保存在测试目录。
+改用 `--client-tools --agentserver-sdk <SDK 根目录> --agentserver-product <Product 文件>` 可以运行直接采集验收。合成账号通过官方外部 provision 创建，测试入口按 Native 的托管读回形状提供该合成身份。官方 Harness 负责两段工具会话，Native relay 和 AgentServer 观察器在执行时把回执送进 Node。首段确认单个小型 MCP 工具直接出现在首个模型请求中，然后按一次性授权提案，省掉一笔 `ToolSearch` 模型请求。续接读取 DSH 回传的 `42`。标题调用属于独立会话，三笔前台模型请求 ID 和回环 HTTP ID 分段逐笔相等。逻辑账本和 journal 保存在测试目录。

@@ -158,7 +158,7 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
         require.True(t, streams[2].done(), "first tool call SSE must end with [DONE]")
         require.True(t, streams[3].done(), "same-ID continuation SSE must end with [DONE]")
         require.False(t, streams[4].done(), "missing evidence must end with a refusal, not [DONE]")
-        for i, want := range [][4]int{{12, 3, 4, 2}, {15, 2, 4, 1}} {
+        for i, want := range nativeFixtureToolUsage() {
             require.NotNil(t, streams[i+2].result)
             usage := streams[i+2].result.Usage
             require.Equal(t, want, [4]int{usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens})
@@ -230,6 +230,14 @@ func (r *nativeFixtureDebits) DeductBalance(_ context.Context, _ int64, amount f
     return nil
 }
 
+func nativeFixtureToolUsage() [][4]int {
+    proposal := [4]int{12, 3, 4, 2}
+    if os.Getenv("NATIVE_SDK_EAGER_TOOL_FIXTURE") == "1" {
+        proposal = [4]int{10, 2, 3, 1}
+    }
+    return [][4]int{proposal, {15, 2, 4, 1}}
+}
+
 func assertSDKReceiptCharges(t *testing.T, account *Account, streams []*fixtureStream) {
     t.Helper()
     const model = "workbuddy-deepseek-v4.1-flash"
@@ -254,7 +262,8 @@ func assertSDKReceiptCharges(t *testing.T, account *Account, streams []*fixtureS
         userRepo: userRepo, billingCacheService: &BillingCacheService{}, deferredService: &DeferredService{}}
     user := &User{ID: 1000}
     key := &APIKey{ID: 1001, User: user, GroupID: &groupID, Group: &Group{ID: groupID, RateMultiplier: 1}}
-    for i, want := range [][4]int{{6, 3, 4, 2}, {10, 2, 4, 1}} {
+    for i, want := range nativeFixtureToolUsage() {
+        want[0] -= want[2] + want[3]
         result := streams[i].result
         require.NoError(t, billing.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
             Result: result, APIKey: key, User: user, Account: account,

@@ -36,6 +36,10 @@ class ToolModel(BaseHTTPRequestHandler):
                 stage, usage = 'proposal', (3, 1, 2, 0)
                 delta = self.tool('DeferExecuteTool', {'toolName': native_call, 'params': {'a': 2}}, 'sdk-proposal')
                 stop = 'tool_calls'
+            elif native_call in functions:
+                stage, usage = 'proposal', (3, 1, 2, 0)
+                delta = self.tool(native_call, {'a': 2}, 'sdk-proposal')
+                stop = 'tool_calls'
             elif 'ToolSearch' in functions:
                 stage, usage = 'search', (2, 1, 1, 1)
                 delta = self.tool('ToolSearch', {'tool_names': [native_call]}, 'sdk-search')

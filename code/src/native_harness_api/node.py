@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from time import perf_counter
 
 from .contracts import (Binding, Identity, NodeOffer, MAX_RESULT_BYTES, PRE_PROMPT_ABORTED,
                         canonical, checked_task, digest, identifier, normalize_request,
@@ -22,7 +23,7 @@ from .workbuddy_chat import OUTPUT_LIMIT_FIELD
 from .workbuddy_tool_contract import TOOL_ERRORS, allow_client_tools
 from .workbuddy_token_usage import METERED_MODELS, measured_usage
 from .errors import ChannelError
-from .stage_timing import timed_stage, trace_task
+from .stage_timing import record_stage, timed_stage, trace_task
 from .text_adapters import TEXT_ALIAS_PREFIXES
 
 
@@ -399,12 +400,15 @@ class Runner:
                     if report_readiness:
                         self._report_attention()
                     raise
+            ready_started = perf_counter() if self.trace_timing and report_readiness else None
             if report_readiness:
                 self.client.heartbeat('available', [digest(b.wire()) for b in self.policy.bindings])
+            offer_started = perf_counter() if self.trace_timing else None
             if wait_for_task and getattr(self.client, 'task_wait_supported', False) is True:
                 offer = self.client.next_task(wait=True)
             else:
                 offer = self.client.next_task()
+            offer_finished = perf_counter() if offer_started is not None else None
             if offer is None:
                 return {'outcome': 'idle'}
             task = self.policy.validate_offer(offer)
@@ -412,6 +416,10 @@ class Runner:
             if self.journal.get(task_id):
                 return {'outcome': 'replayed', 'code': 'ALREADY_CONSUMED'}
             with trace_task(task_id, enabled=self.trace_timing):
+                if ready_started is not None:
+                    record_stage('node.readiness_heartbeat', elapsed_ms=(offer_started - ready_started) * 1000)
+                if offer_started is not None:
+                    record_stage('node.offer_wait_and_fetch', elapsed_ms=(offer_finished - offer_started) * 1000)
                 if self.resident is None:
                     return self._start_task(task, task_id, attempt_id)
                 try:

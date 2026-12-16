@@ -75,6 +75,8 @@ Facade 只监听 `127.0.0.1:8790`。用 [Native 反代片段](../deploy/native-h
 
 在 SDK 声明支持 `codebuddy.ai/disallowedTools` 时，Native 对接收客户端工具的 WorkBuddy 会话禁用内置 `Bash` 和 `PowerShell`。DSH 通过原会话的 MCP 目录提供和执行工具。普通 WorkBuddy 会话沿用原生设置，工具授权仍核对同一会话、轮次、调用 ID 和参数。
 
+固定 AgentServer relay 可以让首轮的单个小型 MCP 工具直接进入首个模型请求，省去为该工具执行的 `ToolSearch`。多工具目录、超过 8 KiB 的单工具定义以及工具结果续接继续使用延迟加载。直接声明工具沿用同一 `allow_once`、结果回传和收尾合同。WorkBuddy 无公开正文时，标准 SSE 等待真实工具提案，内部推理、目录搜索和 MCP 收据继续留在本机。 [腾讯 WorkBuddy MCP 延迟加载](https://cloud.tencent.cn/document/product/1831/137039)
+
 Native 通过 WorkBuddy 官方 ACP 的 `session/new.mcpServers` 挂接本机临时 MCP 服务。它公布本轮 DSH 的函数和参数 schema。WorkBuddy 的 `tools/call` 只登记提案并返回交接回执。原生轮次结束、会话关闭、进程清理和账本写入得到确认后，Provider 才返回带稳定 ID 的 `tool_calls`，由 DSH 执行工具。流式请求可以提前收到首次 MCP 回复前已产生的正文。首次 MCP 回复开始后，Node 停止发布本轮文本预览，避免回显内部交接信息。工具终态只发送一次 `tool_calls` 和 `[DONE]`。旧任务中没有可见性标记的工具正文仍等待权威结果。 [ACP 会话与 MCP](https://agentclientprotocol.com/protocol/v1/session-setup) · [MCP 工具协议](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
 
 流式和非流式观察一旦读到 `liveness=unknown`，即返回已受理的 `EXECUTION_UNCERTAIN`。流式错误不带 `[DONE]`。原任务及槽位继续按原账本执行恢复规则。正常运行的任务仍使用配置的长等待时间。工具预览的 v2 事件字段需要 Native Ledger 和 Facade 先支持，再更新 Node。

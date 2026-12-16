@@ -92,6 +92,11 @@ class WorkBuddyNodeSession(PublicSfeSession):
         end_stage(self._bootstrap_timing, raised=raised)
         self._bootstrap_timing = None
 
+    def new_session(self, cwd):
+        if self._agent_metering and self.mcp_handoff is not None:
+            return self._command('new_session', cwd, self.mcp_handoff.servers(agentserver=True))
+        return super().new_session(cwd)
+
     def receive(self, frame):
         reply = super().receive(frame)
         if self.ready and self._bootstrap_timing is not None:

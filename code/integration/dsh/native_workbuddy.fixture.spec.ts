@@ -84,8 +84,11 @@ it('uses the stock DSH transport through a stock Sub2API forwarder and Native Wo
       expect(call?.id).toMatch(/^call_native_task_[0-9a-f]{32}$/)
       expect(results[0]?.data.message).toMatchObject({ toolCallId: call?.id, content: [{ type: 'text', text: '42' }], isError: false })
       expect(assistants.at(-1)?.data.message.content).toEqual([{ type: 'text', text: '42' }])
+      const directlyAdvertisedTool = process.env.NATIVE_SDK_EAGER_TOOL_FIXTURE === '1'
       expect(assistants.map(event => event.data.usage)).toEqual([
-        expect.objectContaining({ inputTokens: 6, outputTokens: 3, cacheReadTokens: 4, cacheWriteTokens: 2, totalTokens: 15 }),
+        expect.objectContaining(directlyAdvertisedTool
+          ? { inputTokens: 6, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 1, totalTokens: 12 }
+          : { inputTokens: 6, outputTokens: 3, cacheReadTokens: 4, cacheWriteTokens: 2, totalTokens: 15 }),
         expect.objectContaining({ inputTokens: 10, outputTokens: 2, cacheReadTokens: 4, cacheWriteTokens: 1, totalTokens: 17 }),
       ])
 

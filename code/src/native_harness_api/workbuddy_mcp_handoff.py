@@ -5,9 +5,10 @@ import hmac
 from secrets import token_hex
 from threading import Lock, Thread
 
+from .contracts import canonical
 from .errors import ChannelError
 from .http_server import bearer, make_server
-from .workbuddy_tool_contract import allow_client_tools, same_client_call
+from .workbuddy_tool_contract import PARENT_FIELD, allow_client_tools, same_client_call
 
 PROTOCOL_VERSIONS = {'2025-03-26', '2025-06-18', '2025-11-25', '2026-07-28'}
 
@@ -42,9 +43,15 @@ class MCPHandoff:
                 server.shutdown()
                 thread.join()
 
-    def servers(self):
-        return [{'name': self.server_name, 'type': 'http', 'url': f'http://{self.host}/mcp',
-                 'headers': [{'name': 'Authorization', 'value': 'Bearer ' + self.token}]}]
+    def servers(self, *, agentserver=False):
+        server = {'name': self.server_name, 'type': 'http', 'url': f'http://{self.host}/mcp',
+                  'headers': [{'name': 'Authorization', 'value': 'Bearer ' + self.token}]}
+        # The pinned AgentServer can include a small proposal catalog in its first
+        # model request. Keep larger catalogs and already answered turns deferred.
+        if (agentserver and PARENT_FIELD not in self.request and len(self.tools) == 1
+                and len(canonical(self.tools).encode('utf-8')) <= 8192):
+            server['_meta'] = {'defer_loading': False}
+        return [server]
 
     def arm(self):
         with self.lock:

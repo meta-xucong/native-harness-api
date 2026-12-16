@@ -57,6 +57,19 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.call(2.0)['isError'])
         self.assertIsNone(self.handoff.seal()[0])
 
+    def test_direct_advertisement_is_limited_to_a_small_single_tool_on_agentserver(self):
+        self.assertNotIn('_meta', self.handoff.servers()[0])
+        self.assertEqual(self.handoff.servers(agentserver=True)[0]['_meta'], {'defer_loading': False})
+        self.request[PARENT_FIELD] = {'id': 'call_native_task_' + '1' * 32,
+                                      'call': {'name': 'fixture', 'arguments': {'a': 2}}}
+        self.assertNotIn('_meta', self.handoff.servers(agentserver=True)[0])
+        for tools in ([dict(self.handoff.tools[0], description='b' * 8192)],
+                      [self.handoff.tools[0], dict(self.handoff.tools[0], name='another')]):
+            with self.subTest(count=len(tools)):
+                contract = {'required': False, 'tools': tools}
+                handoff = MCPHandoff({TOOLS_FIELD: contract}, contract)
+                self.assertNotIn('_meta', handoff.servers(agentserver=True)[0])
+
     def test_only_text_before_the_first_mcp_reply_is_public(self):
         for accepted in (True, False):
             with self.subTest(accepted=accepted):

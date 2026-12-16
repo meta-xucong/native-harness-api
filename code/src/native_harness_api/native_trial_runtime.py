@@ -165,7 +165,7 @@ class NativeTrialConfig(RuntimeConfig):
                         env = profile.begin_node_execution(assets['host_node'], before_mark=mark_execution)
                         if self.workbuddy_node_adapter == AGENT_ADAPTER_ID:
                             env['NATIVE_HARNESS_REQUIRE_PRODUCT_READY'] = '1'
-                        trace_pipe = self.workbuddy_node_adapter == PIPE_ADAPTER_ID and trace_enabled()
+                        trace_pipe = self.workbuddy_node_adapter in (PIPE_ADAPTER_ID, AGENT_ADAPTER_ID) and trace_enabled()
                         if trace_pipe:
                             env['NATIVE_HARNESS_PIPE_TIMING'] = '1'
                         engine = workbuddy_node_session.WorkBuddyNodeOwnedSession(

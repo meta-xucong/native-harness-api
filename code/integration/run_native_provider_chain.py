@@ -193,6 +193,8 @@ def main():
                 env['NATIVE_DSH_CLIENT_TOOLS'] = str(int(args.client_tools))
                 if args.sdk_tool_receipts or args.agentserver_sdk:
                     env['NATIVE_SDK_RECEIPT_BILLING'] = '1'
+                if args.agentserver_sdk:
+                    env['NATIVE_SDK_EAGER_TOOL_FIXTURE'] = '1'
                 test_name = 'TestNativeWorkBuddyDSH'
             subprocess.run([args.go, 'test', '-tags', 'unit', '-overlay', str(overlay),
                             './internal/service', '-run', f'^{test_name}$', '-count=1', '-v'],
@@ -219,15 +221,15 @@ def main():
                 with closing(sqlite3.connect((root/'ledger.sqlite').as_uri() + '?mode=ro', uri=True)) as db:
                     receipts = [json.loads(row[0])['usage'] for row in db.execute(
                         'SELECT result FROM harness_tasks WHERE result IS NOT NULL AND json_extract(result, \'$.usage.state\') = \'measured\'')]
-                by_output = {usage['output_tokens']: usage for usage in receipts}
-                assert len(receipts) == 2 and set(by_output) == {2, 3}
+                assert len(receipts) == 2
                 keys = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens')
                 expected_receipts = ([(12, 3, 4, 2)] if args.sdk_tool_receipts
                                      else [(2, 1, 1, 1), (3, 1, 2, 1), (7, 1, 1, 0)])
                 if args.agentserver_sdk:
-                    expected_receipts = [(2, 1, 1, 1), (3, 1, 2, 0), (7, 1, 1, 1)]
-                for output, wanted in ((3, expected_receipts), (2, [(15, 2, 4, 1)])):
-                    usage = by_output[output]
+                    expected_receipts = [(3, 1, 2, 0), (7, 1, 1, 1)]
+                for wanted in (expected_receipts, [(15, 2, 4, 1)]):
+                    total = tuple(map(sum, zip(*wanted)))
+                    usage, = (item for item in receipts if tuple(item[k] for k in keys) == total)
                     rows = usage['requests']
                     assert len({row['request_evidence_id'] for row in rows}) == len(wanted)
                     assert all(row['response_model'] == fixture_deepseek for row in rows)
@@ -236,6 +238,7 @@ def main():
                 if args.sdk_tool_receipts:
                     from native_harness_api.usage_evidence import _request_evidence_id
 
+                    by_output = {usage['output_tokens']: usage for usage in receipts}
                     original = json.loads(args.sdk_tool_receipts.read_text(encoding='utf-8'))
                     for sdk_receipt in original:
                         identity = ('synthetic-root', 'synthetic-run', 'synthetic-root', 'synthetic-run',
@@ -246,7 +249,9 @@ def main():
                                           'native_receipt': row}), flush=True)
                 if args.agentserver_sdk:
                     assert [[row['stage'] for row in records] for records in sdk_observations] == [
-                        ['title', 'search', 'proposal', 'proposal-end'], ['title', 'continuation']]
+                        ['title', 'proposal', 'proposal-end'], ['title', 'continuation']]
+                    assert any(name.startswith('mcp__native_client_') and name.endswith('__fixture_tool')
+                               for name in sdk_observations[0][1]['functions'])
                     print(f'Isolated SDK run and journal retained at {root}')
                 print('PASS: stock DSH tool round, same-ID continuation, terminal refusal, and metering receipts in Native Ledger')
             else:

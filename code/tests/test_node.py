@@ -121,21 +121,25 @@ class NodeTests(unittest.TestCase):
 
     def test_timing_locates_lost_grant_without_logging_details_or_recovering_twice(self):
         self.client.lose_grant = True
+        heartbeats = []
+        self.client.heartbeat = lambda state, _: heartbeats.append(state)
         runner = self.runner()
         runner.trace_timing = True
         log = StringIO()
         with redirect_stderr(log):
-            first = runner.run_once()
+            first = runner.run_once(report_readiness=True)
             recovered = runner.run_once(allow_new=False)
 
         self.assertEqual(first, recovered)
         self.assertEqual(first['outcome'], 'pending')
         self.assertEqual(self.client.starts, 1)
         self.assertEqual(self.adapter.start_count, 0)
+        self.assertEqual(heartbeats, ['available'])
         records = [json.loads(line) for line in log.getvalue().splitlines()]
         stages = ['node.claim_request', 'node.journal_claim', 'node.start_grant_request']
         self.assertEqual([(row['stage'], row['event']) for row in records],
-                         [(stage, event) for stage in stages for event in ('begin', 'end')])
+                         [('node.readiness_heartbeat', 'end'), ('node.offer_wait_and_fetch', 'end')]
+                         + [(stage, event) for stage in stages for event in ('begin', 'end')])
         for record in records:
             self.assertEqual(record['task_id'], 'task-1')
             self.assertEqual(record['type'], 'native_stage_timing')
