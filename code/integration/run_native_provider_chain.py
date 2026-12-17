@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from unittest.mock import patch
 
 UPSTREAM_SHA = '6b4b37db43443b5e88e424fe3c69602cc3810dfb'
 DSH_SHA = 'da0d9842537f4ce472691d53ad9467eaa5a0b0a8'
@@ -94,6 +96,8 @@ def main():
         service = Service('fixture-source', bridge, {b.model_alias: b for b in bindings}, True, owner)
         provider = OpenAIProvider({'fixture-native-provider-token': service}, mode=mode, wait_seconds=20, poll_seconds=.02,
                                   workbuddy_chat=workbuddy, workbuddy_client_tools=args.client_tools)
+        if args.client_tools and not args.agentserver_sdk:
+            stack.enter_context(patch('native_harness_api.openai_provider.DSH_PROGRESS_SECONDS', .4))
         provider_url = stack.enter_context(http_server(provider))
         calls = []
         sdk_observations = []
@@ -117,6 +121,11 @@ def main():
                     if args.sdk_tool_receipts:
                         env['NATIVE_FIXTURE_SDK_RECEIPTS'] = str(args.sdk_tool_receipts.resolve(strict=True))
                     prompt = messages[0]['content']
+                    if not args.agentserver_sdk and json.loads(prompt.split('\n', 1)[1])[-1] == {
+                            'role': 'user', 'content': 'Call fixture_tool with a=2, then use its result'}:
+                        # The gateway fixture sends a new HTTP request after the
+                        # original stream opens. Keep the synthetic slot occupied.
+                        time.sleep(4)
                     with ExitStack() as case:
                         command, workspace = [sys.executable, '-u', str(CHILD.resolve())], root
                         live = args.agentserver_sdk and 'Request fixture_tool in the denial fixture' not in prompt
@@ -194,6 +203,8 @@ def main():
                 stack.callback(scenario.unlink)
                 env.update(NATIVE_DSH_NODE=str(args.node.resolve(strict=True)), NATIVE_DSH_CHECKOUT=str(args.dsh.resolve()))
                 env['NATIVE_DSH_CLIENT_TOOLS'] = str(int(args.client_tools))
+                if args.client_tools and not args.agentserver_sdk:
+                    env['NATIVE_DSH_OVERLAP_FIXTURE'] = '1'
                 if args.sdk_tool_receipts or args.agentserver_sdk:
                     env['NATIVE_SDK_RECEIPT_BILLING'] = '1'
                 if args.agentserver_sdk:

@@ -4,8 +4,10 @@ One trusted resource domain, not downstream-user isolation. Without a directly
 received Idempotency-Key every HTTP request is a new operation, including a
 gateway retry. This process never retries submission or executes a model.
 """
+from datetime import datetime, timezone
 import hashlib
 import math
+import sys
 import time
 import threading
 import uuid
@@ -15,12 +17,13 @@ from .errors import ChannelError
 from .event_contract import project_events
 from .facade import Facade
 from .http_server import EventStream, single_header
-from .workbuddy_chat import MAX_REQUESTED_OUTPUT, MAX_WORKBUDDY_HTTP_BYTES, OUTPUT_LIMIT_FIELD, text_history
+from .workbuddy_chat import DSH_WAIT_STATUS, MAX_REQUESTED_OUTPUT, MAX_WORKBUDDY_HTTP_BYTES, OUTPUT_LIMIT_FIELD, text_history
 from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, TOOL_ERRORS, TOOL_REQUEST_FIELDS,
                                     client_call_index, client_call_task, normalize_tools, result_proposals, same_client_call)
 
 MAX_OBSERVATION_WAIT_SECONDS = 7200
 STREAM_HEARTBEAT_SECONDS = 15
+DSH_PROGRESS_SECONDS = 60
 
 
 def normalize_provider_request(payload, *, workbuddy_chat=False, workbuddy_client_tools=False):
@@ -119,9 +122,24 @@ def sse(value):
     return ("data: " + canonical(value) + "\n\n").encode()
 
 
-class _SourceBusy(ChannelError):
-    def __init__(self):
+def _observe_provider(event, request_id, **metadata):
+    try:
+        record = dict(type="native_provider_http", time_utc=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                      event=event, request_id=request_id, **metadata)
+        print(canonical(record), file=sys.stderr, flush=True)
+    except (AttributeError, OSError, ValueError):
+        pass  # Diagnostics do not change admission or the response.
+
+
+class _ProviderBusy(ChannelError):
+    def __init__(self, busy_at):
         super().__init__("PROVIDER_BUSY", 409, accepted=False)
+        self.busy_at = busy_at
+
+
+class _SourceBusy(_ProviderBusy):
+    def __init__(self):
+        super().__init__("facade_source_io")
 
 
 class OpenAIProvider:
@@ -158,10 +176,24 @@ class OpenAIProvider:
                 for alias in models]}, {}
         if method != "POST" or path != "/v1/chat/completions":
             raise ChannelError("NOT_FOUND", 404)
+        request_id = uuid.uuid4().hex
+        try:
+            status, body, response_headers = self._complete(service, headers, payload, request_id)
+        except ChannelError as error:
+            error.request_id = request_id
+            if isinstance(error, _ProviderBusy):
+                _observe_provider("busy", request_id, busy_at=error.busy_at)
+            raise
+        return status, body, {**response_headers, "X-Request-ID": request_id}
+
+    def _complete(self, service, headers, payload, request_id):
         if single_header(headers, "X-Native-Stream-Protocol", required=False) is not None:
             raise ChannelError("NATIVE_STREAM_PROTOCOL_UNSUPPORTED", 400)
+        user_agents = headers.get_all("User-Agent", [])
+        dsh_progress = self.workbuddy_chat and len(user_agents) == 1 and user_agents[0].startswith("deepseek-harness/")
         request, stream = normalize_provider_request(payload, workbuddy_chat=self.workbuddy_chat,
                                                      workbuddy_client_tools=self.workbuddy_client_tools)
+        dsh_progress = dsh_progress and request["model"].startswith("workbuddy-")
         key = single_header(headers, "Idempotency-Key", required=False)
         if key is not None and (len(key) > 256 or any(ord(c) < 33 or ord(c) > 126 for c in key)):
             raise ChannelError("INVALID_IDEMPOTENCY_KEY", 400)
@@ -179,7 +211,8 @@ class OpenAIProvider:
             if parent:
                 next_proposal = self._check_tool_parent(service, request['model'], parent)
                 if next_proposal is not None:
-                    return self._next_tool_response(next_proposal, stream)
+                    return self._next_tool_response(next_proposal, stream, self._stream_receipt(
+                        request_id, client_call_task(parent['id'])))
             if resume is not None:
                 raise ChannelError("TASK_NOT_FOUND", 404, accepted=False)
             bindings = self.core.validated_bindings(service, self.core.mode)
@@ -196,7 +229,7 @@ class OpenAIProvider:
                     # This conflict belongs to the request, not the upstream account.
                     # A 429 makes some OpenAI gateways cool down the whole provider.
                     if (error.code, error.status) == ("queue_capacity", 429):
-                        raise ChannelError("PROVIDER_BUSY", 409, accepted=False) from None
+                        raise _ProviderBusy("ledger_execution_slot") from None
                     raise
                 raise ChannelError("EXECUTION_UNCERTAIN", 409, accepted=True) from None
             checked_task(task, identity, request_digest, service.bridge.ledger_instance)
@@ -214,7 +247,8 @@ class OpenAIProvider:
             # Reserve the final error flush inside, never beyond, the budget.
             observe_deadline = deadline - min(.05, self.wait_seconds / 2)
             include_usage = payload.get('stream_options', {}).get('include_usage', False)
-            return 200, EventStream(self._stream(task, context, observe_deadline, include_usage), deadline), {}
+            return 200, EventStream(self._stream(task, context, observe_deadline, include_usage, dsh_progress),
+                                    deadline, self._stream_receipt(request_id, context[4])), {}
         try:
             while True:
                 self._check(task, context)
@@ -252,7 +286,13 @@ class OpenAIProvider:
             raise ChannelError('CLIENT_TOOL_RESULT_MISMATCH', 409, accepted=False, param='messages') from None
 
     @staticmethod
-    def _next_tool_response(reply, stream):
+    def _stream_receipt(request_id, task_id):
+        def on_close(reason, done_written):
+            _observe_provider("stream_closed", request_id, task_id=task_id, reason=reason, done_written=done_written)
+        return on_close
+
+    @staticmethod
+    def _next_tool_response(reply, stream, on_close):
         if not stream:
             return 200, reply, {}
         base = {**reply, 'object': 'chat.completion.chunk'}
@@ -260,7 +300,7 @@ class OpenAIProvider:
         frames = (sse({**base, 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'tool_calls': [
             {'index': 0, **tool}]}, 'finish_reason': None}]}),
             sse({**base, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}]}), b'data: [DONE]\n\n')
-        return 200, EventStream((frame for frame in frames), time.monotonic()+5), {}
+        return 200, EventStream((frame for frame in frames), time.monotonic()+5, on_close), {}
 
     def _call_bridge(self, method, *args):
         # One source call leaves the Bridge's other bounded slot for the Node.
@@ -294,15 +334,20 @@ class OpenAIProvider:
             raise ChannelError(code, 409, accepted=True)
         time.sleep(min(self.poll_seconds, remaining))
 
-    def _stream(self, task, context, deadline, include_usage=False):
+    def _stream(self, task, context, deadline, include_usage=False, dsh_progress=False):
         bridge, identity, request_digest, frozen_binding, task_id = context
         client_tools = TOOLS_FIELD in task['request']['client_request']
         cursor, sent_parts, sent_length, sent_bytes = 0, [], 0, 0
-        last_heartbeat = time.monotonic()
+        last_heartbeat = last_progress = time.monotonic()
 
         def heartbeat():
-            nonlocal last_heartbeat
+            nonlocal last_heartbeat, last_progress
             now = time.monotonic()
+            # DSH watches parsed completion events, so SSE comments alone cannot
+            # keep an accepted stream open while WorkBuddy is silent.
+            if dsh_progress and now - last_progress >= DSH_PROGRESS_SECONDS:
+                last_heartbeat = last_progress = now
+                return chunk({"reasoning_content": DSH_WAIT_STATUS + "\n"})
             if now - last_heartbeat < STREAM_HEARTBEAT_SECONDS:
                 return None
             last_heartbeat = now
@@ -336,7 +381,7 @@ class OpenAIProvider:
         try:
             self._check(task, context)
             yield chunk({"role": "assistant"})
-            last_heartbeat = time.monotonic()
+            last_heartbeat = last_progress = time.monotonic()
             while True:
                 if task.get("result") or task.get("result_expired"):
                     final = completion(task)
@@ -364,7 +409,7 @@ class OpenAIProvider:
                             delta = suffix(data["text"])
                             if delta:
                                 yield chunk({"content": delta})
-                                last_heartbeat = time.monotonic()
+                                last_heartbeat = last_progress = time.monotonic()
                         elif kind == "text_delta":
                             size = len(data["text"].encode("utf-8"))
                             if sent_bytes + size > MAX_RESULT_BYTES:
@@ -373,7 +418,7 @@ class OpenAIProvider:
                             sent_length += len(data["text"])
                             sent_bytes += size
                             yield chunk({"content": data["text"]})
-                            last_heartbeat = time.monotonic()
+                            last_heartbeat = last_progress = time.monotonic()
                         elif kind == "completion":
                             final = data
                         elif kind == "task_error":

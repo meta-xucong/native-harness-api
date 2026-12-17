@@ -14,6 +14,7 @@ MAX_WORKBUDDY_HTTP_BYTES = 1024 * 1024
 MAX_WORKBUDDY_PROMPT_FRAME_BYTES = MAX_WORKBUDDY_REQUEST_BYTES + 4096
 CLI_OUTPUT_CEILING = 100_000
 CLI_OUTPUT_ENV = "CODEBUDDY_CODE_MAX_OUTPUT_TOKENS"
+DSH_WAIT_STATUS = "[Native Harness 状态] 正在等待 WorkBuddy 返回。"
 
 
 def effective_output_limit(limit):
@@ -65,6 +66,13 @@ def text_history(messages, *, client_tools=False):
         if not isinstance(message, dict) or not {'role', 'content'} <= set(message):
             raise ChannelError("INVALID_MESSAGE", 400, param="messages")
         role, content = message["role"], message["content"]
+        if role == 'assistant':
+            # A readback can use a different client from the original DSH stream.
+            # Only our exact wait markers are excluded from execution identity.
+            reasoning = message.get('reasoning_content')
+            if isinstance(reasoning, str) and reasoning.strip() and all(
+                    line == DSH_WAIT_STATUS for line in reasoning.strip().splitlines() if line):
+                message = {key: value for key, value in message.items() if key != 'reasoning_content'}
         if pending and role != 'tool':
             raise ChannelError('INVALID_TOOL_HISTORY', 400, param='messages')
         parent = None

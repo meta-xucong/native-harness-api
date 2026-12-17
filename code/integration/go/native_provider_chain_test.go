@@ -72,11 +72,17 @@ type fixtureStream struct {
     http.ResponseWriter
     wire bytes.Buffer
     result *OpenAIForwardResult
+    afterFirstWrite func()
 }
 
 func (w *fixtureStream) Write(frame []byte) (int, error) {
     n, err := w.ResponseWriter.Write(frame)
     w.wire.Write(frame[:n])
+    if n > 0 && w.afterFirstWrite != nil {
+        hook := w.afterFirstWrite
+        w.afterFirstWrite = nil
+        hook()
+    }
     return n, err
 }
 
@@ -122,6 +128,10 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
 
     var streams []*fixtureStream
     var streamsMu sync.Mutex
+    var rejected *httptest.ResponseRecorder
+    overlap := os.Getenv("NATIVE_DSH_OVERLAP_FIXTURE") == "1"
+    competing := &OpenAIGatewayService{cfg: nativeFixtureConfig(),
+        httpUpstream: &nativeProviderHTTP{t: t, origin: origin, workbuddy: true}}
     gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
         if req.Method != http.MethodPost || req.URL.Path != "/v1/chat/completions" {
             http.NotFound(w, req)
@@ -134,6 +144,16 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
         }
         stream := &fixtureStream{ResponseWriter: w}
         streamsMu.Lock()
+        if overlap && len(streams) == 2 {
+            stream.afterFirstWrite = func() {
+                const body = `{"model":"workbuddy-deepseek-v4.1-flash","messages":[{"role":"user","content":"competing request fixture"}]}`
+                recorder := httptest.NewRecorder()
+                c, _ := gin.CreateTestContext(recorder)
+                c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+                _, _ = competing.ForwardAsChatCompletions(c.Request.Context(), c, account, []byte(body), "", "")
+                rejected = recorder
+            }
+        }
         streams = append(streams, stream)
         streamsMu.Unlock()
         c, _ := gin.CreateTestContext(stream)
@@ -151,6 +171,12 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
     t.Log(string(output))
     require.NoError(t, err)
     gateway.Close()
+    if overlap {
+        require.NotNil(t, rejected)
+        require.Equal(t, http.StatusConflict, rejected.Code)
+        require.Contains(t, rejected.Body.String(), "PROVIDER_BUSY")
+        t.Log("overlapping request rejected with 409 while the original DSH tool stream continued")
+    }
     clientTools := os.Getenv("NATIVE_DSH_CLIENT_TOOLS") == "1"
     serial := os.Getenv("NATIVE_DSH_SERIAL_TOOL_FIXTURE") == "1"
     final := 3
@@ -159,6 +185,10 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
         require.Len(t, upstream.seen, final+2)
         require.Len(t, streams, final+2)
         require.True(t, streams[2].done(), "first tool call SSE must end with [DONE]")
+        if overlap {
+            require.GreaterOrEqual(t, strings.Count(streams[2].wire.String(), `"reasoning_content"`), 2)
+            require.Regexp(t, `^[0-9a-f]{32}$`, streams[2].result.RequestID)
+        }
         require.True(t, streams[final].done(), "same-ID continuation SSE must end with [DONE]")
         require.True(t, streams[final+1].done(), "tool error must end the transport without a truncation")
         require.Contains(t, streams[final+1].wire.String(), "CLIENT_TOOL_PERMISSION_DENIED")

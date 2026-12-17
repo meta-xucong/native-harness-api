@@ -25,26 +25,28 @@ it('uses the stock DSH transport through a stock Sub2API forwarder and Native Wo
   const provider = 'native-fixture'
   const deepseek = 'workbuddy-deepseek-v4.1-flash'
   const glm = 'workbuddy-glm-5.3-flash'
+  const overlap = process.env.NATIVE_DSH_OVERLAP_FIXTURE === '1'
   await context.plugin(LlmRuntime)
-  const profiles = resolveProfiles({
-    [provider]: { api: 'openai-completions', baseURL: origin + '/v1', models: [
-      { id: deepseek }, { id: glm, compat: { maxTokensField: 'max_tokens' } },
-    ] },
-  })
+  const profile = { api: 'openai-completions' as const, baseURL: origin + '/v1', models: [
+    { id: deepseek }, { id: glm, compat: { maxTokensField: 'max_tokens' as const } },
+  ] }
+  let profiles = resolveProfiles({ [provider]: profile })
   const dispose = context.llm.registerAdapter([provider], new PiAiAdapter({
     profiles: () => profiles, resolveApiKey: () => Promise.resolve('fixture-sub2-user-token'), auth: memoryAuth(),
   }))
   const user = (text: string) => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
   try {
     const plain = await assemble(context, { provider, model: deepseek, messages: [user('First isolated user prompt')] })
-    expect(plain.finish.kind).toBe('stop')
-    expect(plain.message.content).toEqual([{ type: 'text', text: 'Fixture first response' }])
+    expect(plain.finish.kind, JSON.stringify(plain.finish)).toBe('stop')
+    expect(plain.message.content.filter(block => !overlap || block.type !== 'reasoning'))
+      .toEqual([{ type: 'text', text: 'Fixture first response' }])
 
     const history = [createSystemMessage('Fixture system instruction'), user('First isolated user prompt'),
       plain.message, user('Isolated follow-up')]
     const limited = await assemble(context, { provider, model: glm, messages: history, maxTokens: 4 })
     expect(limited.finish.kind).toBe('max-tokens')
-    expect(limited.message.content).toEqual([{ type: 'text', text: 'PONG' }])
+    expect(limited.message.content.filter(block => !overlap || block.type !== 'reasoning'))
+      .toEqual([{ type: 'text', text: 'PONG' }])
 
     if (process.env.NATIVE_DSH_CLIENT_TOOLS !== '1') {
       const tools = [{ name: 'fixture_tool', description: 'Fixture', parameters: { type: 'object', properties: {} } }]
@@ -52,6 +54,7 @@ it('uses the stock DSH transport through a stock Sub2API forwarder and Native Wo
       expect(external.finish.kind).toBe('error')
       expect(JSON.stringify(external.finish)).toContain('CLIENT_TOOLS_UNSUPPORTED')
     } else {
+      if (overlap) profiles = resolveProfiles({ [provider]: { ...profile, streamIdleTimeoutMs: 3000 } })
       await context.plugin(SessionStore)
       await context.plugin(PersistedSessionDataService)
       await context.plugin(SessionProjections)
@@ -91,7 +94,12 @@ it('uses the stock DSH transport through a stock Sub2API forwarder and Native Wo
         expect(calls[1]?.id).toBe(`${call?.id}_2`)
         expect(results[1]?.data.message).toMatchObject({ toolCallId: calls[1]?.id, content: [{ type: 'text', text: '43' }], isError: false })
       }
-      expect(assistants.at(-1)?.data.message.content).toEqual([{ type: 'text', text: '42' }])
+      if (overlap) {
+        expect(assistants[0]?.data.message.content.some(block => block.type === 'reasoning'
+          && block.text.includes('[Native Harness 状态]'))).toBe(true)
+      }
+      expect(assistants.at(-1)?.data.message.content.filter(block => !overlap || block.type !== 'reasoning'))
+        .toEqual([{ type: 'text', text: '42' }])
       const directlyAdvertisedTool = process.env.NATIVE_SDK_EAGER_TOOL_FIXTURE === '1'
       expect(assistants.map(event => event.data.usage)).toEqual([
         expect.objectContaining(directlyAdvertisedTool

@@ -13,6 +13,7 @@ from native_harness_api.contracts import MAX_RESULT_BYTES, Binding
 from native_harness_api.errors import ChannelError
 from native_harness_api.facade import Service
 from native_harness_api.openai_provider import OpenAIProvider, normalize_provider_request
+from native_harness_api.workbuddy_chat import DSH_WAIT_STATUS
 from tests.fakes.server import running
 from tests.test_contracts import request, task_result
 
@@ -89,6 +90,7 @@ class ProviderTests(unittest.TestCase):
                         future.result(timeout=2)
                     self.assertEqual((caught.exception.code, caught.exception.status, caught.exception.accepted),
                                      ("PROVIDER_BUSY", 409, False))
+                    self.assertEqual(caught.exception.busy_at, "facade_source_io")
                 self.assertEqual(self.bridge.submissions, 0)
             finally:
                 release.set()
@@ -134,6 +136,7 @@ class ProviderTests(unittest.TestCase):
                     other.result(timeout=5)
                 self.assertEqual((caught.exception.code, caught.exception.status, caught.exception.accepted),
                                  ("PROVIDER_BUSY", 409, False))
+                self.assertEqual(caught.exception.busy_at, "ledger_execution_slot")
 
         remaining = b"".join(stream.frames)
         self.assertIn(b'"content":"K"', remaining)
@@ -369,6 +372,54 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(len(self.bridge.pages),1)
         frames.close()
 
+    def test_dsh_progress_keeps_reply_separate_from_text_and_usage(self):
+        binding = Binding('workbuddy-binding', 1, 'workbuddy-test', 'fixture-model')
+        service = replace(self.service, bindings={binding.model_alias: binding})
+        payload = dict(request(), model=binding.model_alias, stream=True, stream_options={'include_usage': True})
+        for user_agent, wants_progress in (('deepseek-harness/0.2.3-alpha.4', True), ('openai-python/2.0', False)):
+            with self.subTest(user_agent=user_agent):
+                self.setUp()
+                service = replace(service, bridge=self.bridge)
+                self.provider = OpenAIProvider({TOKEN: service}, mode='harness_local_trial',
+                                               wait_seconds=1, poll_seconds=.001, workbuddy_chat=True)
+                self.bridge.ready = False
+                self.bridge.terminal_result = {
+                    **task_result()['result'], 'model_evidence': {'selected': 'fixture-model', 'reported': 'fixture-model'},
+                }
+                headers = self.headers(**{'User-Agent': user_agent})
+                with patch('native_harness_api.openai_provider.DSH_PROGRESS_SECONDS', .003):
+                    _, body, _ = self.call(payload, headers=headers)
+                    frames = iter(body.frames)
+                    first = next(frames)
+                    self.assertIn(b'"role":"assistant"', first)
+                    if wants_progress:
+                        for _ in range(2):
+                            frame = json.loads(next(frames)[6:])
+                            self.assertEqual(frame['choices'][0]['delta'], {'reasoning_content': DSH_WAIT_STATUS + '\n'})
+                            self.assertNotIn('usage', frame)
+                    self.bridge.pages = [
+                        page(('text_delta', {'text': 'real synthetic output'}),
+                             ('task_terminal', {'outcome': 'succeeded', 'liveness': 'stopped_confirmed'}),
+                             terminal=2),
+                    ]
+                    final = b''.join(frames)
+                self.assertIn(b'"content":"real synthetic output"', final)
+                self.assertNotIn(b'reasoning_content', final)
+                self.assertEqual(final.count(b'data: [DONE]'), 1)
+                self.assertEqual(self.bridge.submissions, 1)
+
+    def test_only_own_dsh_progress_is_skipped_when_history_is_replayed(self):
+        messages = [{'role': 'user', 'content': 'first'}, {'role': 'assistant', 'content': '42'},
+                    {'role': 'user', 'content': 'second'}]
+        payload = dict(request(), model='workbuddy-test', messages=messages)
+        expected, _ = normalize_provider_request(payload, workbuddy_chat=True)
+        messages[1]['reasoning_content'] = (DSH_WAIT_STATUS + '\n') * 3
+        replay, _ = normalize_provider_request(payload, workbuddy_chat=True)
+        self.assertEqual(replay, expected)
+        self.error("INVALID_MESSAGE", lambda: normalize_provider_request(payload))
+        messages[1]['reasoning_content'] += 'arbitrary reasoning'
+        self.error("INVALID_MESSAGE", lambda: normalize_provider_request(payload, workbuddy_chat=True))
+
     def test_v2_delta_events_reach_sse_without_waiting_for_terminal(self):
         self.bridge.ready=False
         self.bridge.pages=[page(("text_delta",{"text":"first "}), ("text_delta",{"text":"feedback"}), more=True),
@@ -418,6 +469,76 @@ class ProviderTests(unittest.TestCase):
                  for call in choice['delta'].get('tool_calls', [])]
         self.assertEqual([call['function']['name'] for call in calls], ['lookup'])
         self.assertEqual(remaining.count(b'[DONE]'), 1)
+
+    def test_busy_http_request_leaves_tool_stream_and_its_receipt_intact(self):
+        binding = Binding('workbuddy-binding', 1, 'workbuddy-test', 'fixture-model')
+        service = replace(self.service, bindings={binding.model_alias: binding})
+        self.provider = OpenAIProvider({TOKEN: service}, mode='harness_local_trial', wait_seconds=8,
+                                       workbuddy_chat=True, workbuddy_client_tools=True)
+        self.bridge.ready = False
+        self.bridge.terminal_result = {**task_result()['result'], 'output_blocks': [],
+            'model_evidence': {'selected': 'fixture-model', 'reported': 'fixture-model'},
+            'client_tool_call': {'name': 'lookup', 'arguments': {}}}
+        task_id = 'task_' + 'a' * 32
+        submit, events = self.bridge.submit, self.bridge.events
+
+        def submit_native(value):
+            task = dict(submit(value), remote_task_id=task_id)
+            self.bridge.records[value['origin_key']] = copy.deepcopy(task)
+            return task
+
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def hold_events(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('test did not release event read')
+            return events(*args, **kwargs)
+
+        self.bridge.submit, self.bridge.events = submit_native, hold_events
+        self.bridge.pages = [page(('task_terminal', {'outcome': 'succeeded', 'liveness': 'stopped_confirmed'}), terminal=1)]
+        payload = json.dumps({'model': binding.model_alias, 'messages': request()['messages'], 'stream': True,
+                              'tools': [{'type': 'function', 'function': {'name': 'lookup'}}]})
+        headers = {'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json',
+                   'User-Agent': 'deepseek-harness/0.2.3-alpha.4'}
+        receipts = []
+
+        def record(event, request_id, **metadata):
+            receipts.append((event, request_id, metadata))
+            if event == 'stream_closed':
+                finished.set()
+
+        with patch('native_harness_api.openai_provider._observe_provider', side_effect=record), running(self.provider) as url:
+            address = urlsplit(url)
+            first = http.client.HTTPConnection(address.hostname, address.port, timeout=5)
+            other = http.client.HTTPConnection(address.hostname, address.port, timeout=5)
+            try:
+                first.request('POST', '/v1/chat/completions', payload, headers)
+                original = first.getresponse()
+                first_id = original.getheader('X-Request-ID')
+                self.assertEqual(original.status, 200)
+                self.assertTrue(entered.wait(5))
+                other.request('POST', '/v1/chat/completions', payload, headers)
+                rejected = other.getresponse()
+                rejected_id = rejected.getheader('X-Request-ID')
+                self.assertEqual(rejected.status, 409)
+                self.assertNotEqual(first_id, rejected_id)
+                self.assertEqual(rejected.getheader('X-Native-Accepted'), 'false')
+                self.assertEqual(json.loads(rejected.read())['error']['message'], 'PROVIDER_BUSY')
+                release.set()
+                wire = original.read()
+                self.assertTrue(finished.wait(5))
+            finally:
+                release.set()
+                first.close()
+                other.close()
+
+        self.assertEqual(wire.count(b'"id":"call_native_' + task_id.encode() + b'"'), 1)
+        self.assertEqual(wire.count(b'"finish_reason":"tool_calls"'), 1)
+        self.assertTrue(wire.endswith(b'data: [DONE]\n\n'))
+        self.assertEqual(self.bridge.submissions, 1)
+        self.assertEqual(receipts, [('busy', rejected_id, {'busy_at': 'facade_source_io'}),
+            ('stream_closed', first_id, {'task_id': task_id, 'reason': 'exhausted', 'done_written': True})])
 
     def test_unknown_task_stops_waiting_and_can_be_observed_again_without_submission(self):
         for streaming in (False, True):
