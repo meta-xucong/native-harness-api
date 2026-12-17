@@ -59,15 +59,20 @@ A slow external SSE reader does not slow or restart native inference: it reads
 the Bridge's durable cursor log. If its cursor expires or storage is exhausted,
 the reader receives an explicit error, never a fabricated successful ending.
 Slow Node-to-Bridge publication keeps the newest unsent draft in bounded memory.
-Backpressure, malformed acknowledgement, transport error or an unfinished
-publisher fails delivery proof and signals cancellation to the active owner.
-The result stays pending/uncertain, no inference retries occur, and a still-running
-publisher is retained. A dropped connection must not turn partial text into a
-successful final completion. Network publication uses the existing bounded
-socket-inactivity timeout, not a guaranteed total HTTP deadline. The final join
-is bounded; a peer that dribbles bytes may keep the publisher alive, in which
-case its reference and uncertain execution slot remain retained. The protocol
-loop itself does not wait for the network.
+For a `504 BRIDGE_TRANSPORT_UNCERTAIN` response, the Node makes one more attempt
+to deliver the same event with the same task, claim, grant, sequence and body.
+The Ledger returns the original ACK when the event already committed. Otherwise
+it stores the event at that sequence. A conflicting event digest is rejected.
+Each HTTP attempt keeps the existing socket-inactivity timeout, and opt-in timing
+includes a separate `node.event_ack_retry` stage.
+
+Persistent transport failure, backpressure or a malformed acknowledgement fails
+delivery proof and signals cancellation to the active owner. A still-running
+publisher is retained with the execution slot quarantined. Without independent
+native terminal and cleanup evidence, the final join keeps its bounded wait.
+After both are verified, the join follows the existing per-request transport
+limits, which do not guarantee a total HTTP deadline. Enqueue remains independent
+of network I/O. Inference runs only once.
 
 Fixtures verify delivery before native invocation returns, snapshot replacement,
 ACK-delayed event ordering, private-event filtering, errors, limits and no replay

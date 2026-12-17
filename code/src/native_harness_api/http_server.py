@@ -1,4 +1,5 @@
 """Bounded loopback-only HTTP adapter for P1a. Not a production web server."""
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass
 import socket
@@ -11,6 +12,7 @@ from .errors import ChannelError
 class EventStream:
     frames: object
     deadline: float
+    on_close: Callable[[str, bool], None] | None = None
 
 
 def single_header(headers, name, *, required=True):
@@ -67,12 +69,16 @@ def make_server(application, host="127.0.0.1", port=0, *, exclusive=False):
                 status, body, headers = exc.status, exc.body(), {}
                 if exc.accepted is not None:
                     headers["X-Native-Accepted"] = str(exc.accepted).lower()
+                if exc.request_id is not None:
+                    headers["X-Request-ID"] = exc.request_id
             except (TimeoutError, OSError):
                 status, body, headers = 408, ChannelError("REQUEST_TIMEOUT", 408).body(), {}
             except Exception:
                 status, body, headers = 500, ChannelError("INTERNAL_ERROR", 500).body(), {}
             if isinstance(body, EventStream):
                 frames = iter(body.frames)
+                done_written = False
+                close_reason = "exhausted"
                 try:
                     self.send_response(status)
                     self.send_header("Content-Type", "text/event-stream")
@@ -85,15 +91,19 @@ def make_server(application, host="127.0.0.1", port=0, *, exclusive=False):
                     for frame in frames:
                         remaining = body.deadline - time.monotonic()
                         if remaining <= 0:
+                            close_reason = "deadline"
                             break
                         self.connection.settimeout(min(5, remaining))
                         self.wfile.write(frame)
                         self.wfile.flush()
+                        done_written |= frame == b"data: [DONE]\n\n"
                 except OSError:
-                    pass  # Only the observer departed, never cancel/re-submit.
+                    close_reason = "write_failed"  # Only the observer departed.
                 finally:
                     frames.close()
                     self.close_connection = True
+                    if body.on_close is not None:
+                        body.on_close(close_reason, done_written)
                 return
             encoded = b'' if body is None and status in (202, 204, 405) else canonical(body).encode()
             try:

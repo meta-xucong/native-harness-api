@@ -8,9 +8,9 @@ import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { relay } from '../tools/workbuddy_named_pipe.mjs';
+import { relay, requireManagedProduct } from '../tools/workbuddy_named_pipe.mjs';
 
-function fixture({ listenerReadyMs, meta, connectDelay = 0 } = {}) {
+function fixture({ listenerReadyMs, meta, connectDelay = 0, newSessionError } = {}) {
   const input = new PassThrough();
   const output = [];
   const listeners = {};
@@ -29,6 +29,10 @@ function fixture({ listenerReadyMs, meta, connectDelay = 0 } = {}) {
     },
     async close() { operations.push('close'); ended.resolve(); },
     session: {
+      async new() {
+        operations.push('new');
+        throw newSessionError;
+      },
       async prompt(params) {
         operations.push('prompt');
         assert.deepEqual(params, { sessionId: 'fixture-session' });
@@ -67,10 +71,66 @@ test('preserves native startup events, returns native ACK and refuses peer reque
   assert.equal((await io.receive(4)).method, 'session/update');
   assert.deepEqual((await io.receive(5)).result, { messageId: 'fixture-message' });
   io.send({ id: 3, method: 'session/close', params: { sessionId: 'fixture-session' } });
-  assert.deepEqual((await io.receive(6)).error, { code: -32602, message: 'WorkBuddy Client request failed' });
+  assert.deepEqual((await io.receive(6)).error, { code: -32602, message: 'WorkBuddy Client request failed',
+    data: { 'native-harness/error-source': 'sdk_coded_error' } });
   io.input.end();
   await io.done;
   assert.deepEqual(io.operations, ['connect', 'prompt', 'close']);
+});
+
+test('classifies a session creation exception without forwarding private SDK data or retrying', async () => {
+  for (const [code, expectedCode] of [['EACCES', 'EACCES'], ['PRIVATE', undefined]]) {
+    const io = fixture({ newSessionError: Object.assign(new Error('PRIVATE'), { code, data: 'PRIVATE' }) });
+    await io.receive(0);
+    io.send({ method: 'initialized', params: {} });
+    io.send({ id: 2, method: 'session/new', params: {} });
+    assert.deepEqual(await io.receive(3), { jsonrpc: '2.0', id: 2, error: {
+      code: -32603,
+      message: 'WorkBuddy Client request failed',
+      data: { 'native-harness/error-source': 'sdk_exception',
+        ...(expectedCode === undefined ? {} : { 'native-harness/system-code': expectedCode }) },
+    } });
+    io.input.end();
+    await io.done;
+    assert.deepEqual(io.operations, ['connect', 'new', 'close']);
+  }
+});
+
+test('signed-in execution waits for the official Product barrier', async () => {
+  const context = { signal: new AbortController().signal, connectionSignal: new AbortController().signal };
+  const prepared = Promise.withResolvers();
+  const runtime = { prepareSessionRuntime(signal, connectionSignal) {
+    assert.equal(signal, context.signal);
+    assert.equal(connectionSignal, context.connectionSignal);
+    return prepared.promise;
+  } };
+  const guarded = requireManagedProduct(() => ({ authenticated: true }), Error, -32002);
+  let settled = false;
+  const reply = guarded.call(runtime, {}, context).then(value => { settled = true; return value; });
+  await delay(0);
+  assert.equal(settled, false);
+  prepared.resolve();
+  assert.deepEqual(await reply, { authenticated: true });
+  const signedOut = requireManagedProduct(() => ({ authenticated: false }), Error, -32002);
+  assert.deepEqual(await signedOut.call({}, {}, context), { authenticated: false });
+});
+
+test('managed credential refresh failure is explicit and remains before session creation', async () => {
+  class RpcError extends Error {
+    constructor(code, message) {
+      super(message);
+      this.code = code;
+    }
+  }
+  const context = { signal: new AbortController().signal };
+  const guarded = requireManagedProduct(() => ({ authenticated: true }), RpcError, -32002);
+  for (const [failure, expected] of [
+    ['Managed authentication operation failed', 'Managed Product authentication refresh failed'],
+    ['PRIVATE upstream error', 'Managed Product startup failed'],
+  ]) {
+    const runtime = { async prepareSessionRuntime() { throw new Error(failure); } };
+    await assert.rejects(guarded.call(runtime, {}, context), { code: -32002, message: expected });
+  }
 });
 
 test('a lost pipe terminates the adapter without a second connection or prompt', async () => {

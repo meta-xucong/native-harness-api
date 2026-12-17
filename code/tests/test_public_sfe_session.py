@@ -135,6 +135,34 @@ class PublicSfeSessionTests(unittest.TestCase):
             'kind': 'invalid_notification', 'method': 'session/update',
             'update_type': 'agent_message_chunk', 'update_stage': 'turn_reducer'})
         self.assertEqual(evidence['outcome'], 'indeterminate')
+
+    def test_acp_v2_error_terminal_after_text_can_close_the_same_turn(self):
+        for detail in (None, {'code': -32603, 'message': 'synthetic error'}):
+            with self.subTest(detail=detail):
+                p = self.selected()
+                request, = unpack(p.prompt('synthetic continuation'))
+                response(p, request, {'messageId': 'input', '_meta': {REQUEST_ID: 'run'}})
+                event(p, text_event())
+                event(p, {**terminal('error'), 'error': detail})
+                close, = unpack(p.close_session())
+                response(p, close, {})
+                evidence = p.evidence()
+                self.assertEqual(evidence['turn']['terminal_reason'], 'error')
+                self.assertEqual(evidence['outcome'], 'failed')
+                self.assertTrue(evidence['session_close_acknowledged'])
+                self.assertNotIn('first_failed_frame', evidence)
+
+    def test_rejected_state_diagnostic_records_only_categories(self):
+        p = self.selected()
+        request, = unpack(p.prompt('synthetic'))
+        response(p, request, {'messageId': 'input', '_meta': {REQUEST_ID: 'run'}})
+        event(p, {**terminal('private field value'), 'state': 'private field value'})
+        self.assertEqual(p.evidence()['first_failed_frame'], {
+            'kind': 'invalid_notification', 'method': 'session/update',
+            'update_stage': 'turn_reducer', 'update_type': 'state_update',
+            'state_update': {'state': 'other', 'stop_reason': 'other',
+                             'has_request_id': True, 'after_terminal': False},
+        })
     def test_no_admission_before_handshake(self):
         p = self.create(); self.assertEqual(p.new_session('/tmp'), ())
         self.assertFalse(p.ready); self.assertEqual(p.start(), ())

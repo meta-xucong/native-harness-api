@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from native_harness_api.public_sfe_session import account_identity_digest
-from public_harness_auth_status import AuthStatusProtocol, PIPE_ADAPTER_ID, bound_target
+from public_harness_auth_status import AuthStatusProtocol, LogoutProtocol, PIPE_ADAPTER_ID, bound_target
 from test_public_sfe_session import identity, initialize, response, unpack, wire
 
 
@@ -14,8 +14,8 @@ SIGNED_OUT = {'state': 'unauthenticated', 'mode': None, 'account': None}
 
 
 class AuthStatusTests(unittest.TestCase):
-    def begin(self, account_value):
-        peer = AuthStatusProtocol(deadline=100, clock=lambda: 0,
+    def begin(self, account_value, protocol=AuthStatusProtocol):
+        peer = protocol(deadline=100, clock=lambda: 0,
                                   expected_account_digest=account_identity_digest(identity()['account']))
         initialized, read = unpack(response(peer, unpack(peer.start())[0], initialize()))
         self.assertEqual([initialized['method'], read['method']], ['initialized', 'account/read'])
@@ -59,6 +59,33 @@ class AuthStatusTests(unittest.TestCase):
         response(peer, request, {'authenticated': 1})
         self.assertFalse(peer.ready)
         self.assertIsNone(peer.observed_at)
+
+    def test_logout_requires_bound_account_and_post_logout_readback(self):
+        peer, request = self.begin(identity(), LogoutProtocol)
+        logout, = unpack(response(peer, request, {'authenticated': True}))
+        self.assertEqual(logout['method'], 'auth/logout')
+        self.assertFalse(peer.ready)
+        confirm, = unpack(response(peer, logout, {}))
+        self.assertEqual(confirm['method'], 'account/read')
+        status, = unpack(response(peer, confirm, SIGNED_OUT))
+        self.assertEqual(status['method'], 'auth/status')
+        self.assertEqual(unpack(response(peer, status, {'authenticated': False})), [])
+        self.assertTrue(peer.ready)
+        self.assertEqual(peer.status, 'signed_out')
+        self.assertFalse(peer.evidence()['prompt_intent_issued'])
+
+    def test_logout_does_not_repeat_or_sign_out_someone_else(self):
+        other = identity()
+        other['account']['id'] = 'other'
+        peer, request = self.begin(other, LogoutProtocol)
+        self.assertEqual(unpack(response(peer, request, {'authenticated': True})), [])
+        self.assertFalse(peer.ready)
+        peer, request = self.begin(identity(), LogoutProtocol)
+        logout, = unpack(response(peer, request, {'authenticated': True}))
+        read, = unpack(response(peer, logout, {}))
+        status, = unpack(response(peer, read, identity()))
+        self.assertEqual(unpack(response(peer, status, {'authenticated': True})), [])
+        self.assertFalse(peer.ready)
 
     def test_selects_agentserver_for_the_same_profile_without_mixing_accounts(self):
         agent_id = 'workbuddy.public-node.agentserver.v1'

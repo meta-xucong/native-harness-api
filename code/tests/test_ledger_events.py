@@ -65,6 +65,16 @@ class NativeLedgerEventFormatTests(unittest.TestCase):
             'claim_id':claim,'start_grant_id':grant,'event_seq':seq,'event_schema_version':version,
             'event':{'type':kind,'text':text}})
 
+    def test_client_preview_is_durable_in_v2_and_v1_snapshots_keep_the_old_shape(self):
+        task, claim, grant = self.started_task('tool-preview')
+        payload = {'claim_id': claim, 'start_grant_id': grant, 'event_seq': 1, 'event_schema_version': 2,
+                   'event': {'type': 'text_snapshot', 'text': 'public', 'client_visible': True}}
+        self.ledger.report_harness_event(self.scope, task, 'node', 'executor', payload)
+        page = self.ledger.harness_events(self.scope, task, format='v2')
+        self.assertEqual(page['events'][-1]['data'], {'text': 'public', 'client_visible': True})
+        legacy = self.ledger.harness_events(self.scope, task, format='v1')
+        self.assertEqual(legacy['events'][-1]['data'], {'text': 'public'})
+
     def test_asset_rejection_releases_slot_with_original_grant_even_after_lost_ack(self):
         root = Path(self.temp.name)
         binding = Binding(**self.binding.wire())
@@ -124,6 +134,63 @@ class NativeLedgerEventFormatTests(unittest.TestCase):
         self.assertEqual(row, (original['grant']['start_grant_id'], canonical({
             'kind': 'asset_verification_failed', 'code': 'NODE_RUNTIME_TREE_MISMATCH',
         })))
+
+    def test_agentserver_product_rejection_completes_original_grant_without_a_session(self):
+        root = Path(self.temp.name)
+        (root / 'workspace').mkdir()
+        evidence_root = root / 'evidence'
+        evidence_root.mkdir()
+        binding = Binding(**self.binding.wire())
+        task = self.ledger.create_harness_task(self.scope, self.task_payload('product-gate'))
+        task_id = task['remote_task_id']
+        policy = NodePolicy('source', 'ledger', frozenset({('tenant', 'principal')}),
+                            (binding,), mode='workbuddy_local_trial')
+        profile = Mock(root=root, state='authenticated_confirmed', expected_account_digest='a' * 64)
+        profile.begin_node_execution.return_value = {'DISABLE_TELEMETRY': '1'}
+        frame = {'kind': 'rpc_error', 'method': 'auth/status', 'rpc_error_code': -32002,
+                 'rpc_error_detail': 'managed_product_auth_refresh_failed'}
+        observation = {
+            'fault': 'TURN_NOT_COMPLETED', 'launch_attempted': True, 'natural_exit_zero': True,
+            'cleanup_confirmed': True,
+            'cleanup': {key: True for key in ('host_exited', 'owned_job_empty', 'handles_closed',
+                                               'cleanup_complete', 'io_threads_stopped')},
+            'session': {'turn': None, 'prompt_intent_issued': False, 'session_new_intent_issued': False,
+                        'session_id_observed': False, 'session_close_acknowledged': False,
+                        'last_setup_step': 'auth/status', 'failure_code': 'rpc_error', 'first_failed_frame': frame},
+        }
+        with running(LedgerHTTP(self.ledger, 'source-secret-123456', 'node-secret-123456')) as url:
+            config = NativeTrialConfig(source='source', ledger_instance='ledger', bridge_url=url,
+                                       binding=binding, owner=('tenant', 'principal'),
+                                       assets_root=root / 'assets', profile_root=root, data_dir=root / 'control',
+                                       workbuddy_node_adapter=AGENT_ADAPTER_ID)
+            adapter = DurableNativeAdapter(evidence_root, binding=binding,
+                                           resolve=lambda _: (config.invoke, project_workbuddy_node_result))
+            node = NodeClient(url, 'node-secret-123456')
+            bridge = BridgeClient(url, 'source-secret-123456', 'ledger')
+            runner = Runner(node, Journal(root / 'journal'), adapter, policy=policy)
+            tools = (None, None, Mock(return_value=profile))
+            assets = {'host_node': root / 'node.exe', 'product_version': '5.11.3'}
+            with patch('native_harness_api.native_trial_runtime._tools', return_value=tools), \
+                 patch('public_harness_runtime_assets.verify_node_runtime_assets', return_value=assets), \
+                 patch('public_harness_runtime_assets.workbuddy_command', return_value=['fixture']), \
+                 patch('native_harness_api.workbuddy_node_session.WorkBuddyNodeOwnedSession') as owned:
+                owned.return_value.run.return_value = observation
+                receipt = runner.run_once()
+                self.assertEqual(owned.return_value.run.call_args.args[2]['NATIVE_HARNESS_REQUIRE_PRODUCT_READY'], '1')
+                owned.return_value.run.assert_called_once()
+            self.assertEqual(receipt['code'], 'PRE_PROMPT_ABORTED')
+            self.assertEqual(receipt['outcome'], 'failed')
+            saved = runner.journal.get(task_id)
+            self.assertTrue(saved['acknowledged'])
+            result = bridge.task(task_id)
+            self.assertEqual(result['start_grant_id'], saved['grant']['start_grant_id'])
+            self.assertEqual(result['result'], receipt)
+            self.assertEqual(bridge.capabilities()['queue']['active_tasks'], 0)
+            self.assertEqual(runner.run_once(allow_new=False), {'outcome': 'idle'})
+        with adapter._connect() as db:
+            recorded, = db.execute('SELECT first_failed_frame FROM protocol_diagnostics').fetchone()
+        self.assertIn('"managed_product_auth_refresh_failed"', recorded)
+        self.assertIn('"session_new_intent_issued":false', recorded)
 
     def test_old_v1_snapshot_replays_in_both_read_formats(self):
         task,claim,grant=self.started_task('legacy')

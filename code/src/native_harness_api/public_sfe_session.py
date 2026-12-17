@@ -12,7 +12,7 @@ import hashlib
 import math
 import re
 import time
-from .beta15_reducer import ContractError, REQUEST_ID, ROOT_ID, SUBAGENT, check, snapshot
+from .beta15_reducer import ContractError, REQUEST_ID, ROOT_ID, SUBAGENT, TURN_STOP_REASONS, WORK_STATES, check, snapshot
 from .beta15_session import FrameDecodeError, SessionCoordinator, decode_frame
 from .beta16_events import Beta16EventProjector, ProjectionError
 from .usage_evidence import UsageEvidence
@@ -24,7 +24,7 @@ _FRAME_KINDS = ('invalid_frame', 'invalid_utf8', 'invalid_json', 'invalid_frame_
                 'invalid_response', 'unknown_response', 'invalid_request',
                 'invalid_notification', 'rpc_error', 'prompt_ack_missing_fields', 'interaction_refused',
                 'tool_permission_denied', 'evidence_changed', 'frame_limit')
-_FRAME_METHODS = ('initialize', 'product/read', 'account/read', 'auth/status', 'session/new',
+_FRAME_METHODS = ('initialize', 'product/read', 'account/read', 'auth/status', 'auth/logout', 'session/new',
                   'session/set_config_option', 'session/prompt', 'session/close', 'session/update',
                   'elicitation/create', 'session/request_permission', 'account/updated',
                   'product/updated', 'mcpServer/startupStatus/updated', '$/cancel_request')
@@ -32,12 +32,15 @@ _RPC_ERROR_DETAILS = ('server_not_initialized', 'workspace_product_changed',
                       'workspace_product_lease_stale', 'product_transition_failed',
                       'harness_shutting_down', 'product_auth_changed',
                       'product_lifecycle_unavailable', 'product_projection_unavailable',
-                      'managed_product_not_ready', 'product_provision_required',
+                      'managed_product_not_ready', 'managed_product_auth_refresh_failed', 'product_provision_required',
                       'external_product_provision_unavailable', 'product_provision_in_progress',
                       'product_provision_reservation_stale', 'acp_agent_profile_not_initialized',
                       'private_acp_state_not_ready', 'session_boundary_not_ready',
                       'session_mcp_state_not_ready', 'subagent_state_not_ready',
                       'host_operation_outcome_unknown', 'other')
+_RPC_ERROR_SOURCES = ('sdk_coded_error', 'sdk_exception')
+_RPC_SYSTEM_CODES = ('EACCES', 'EPERM', 'ENOENT', 'EIO', 'EPIPE', 'ECONNRESET', 'ETIMEDOUT',
+                     'ERR_MODULE_NOT_FOUND', 'ERR_INVALID_ARG_TYPE')
 _PROMPT_ACK_FIELDS = ('messageId', '_meta', '_meta.' + REQUEST_ID)
 _SESSION_UPDATE_TYPES = ('agent_message', 'agent_message_chunk', 'agent_thought', 'agent_thought_chunk',
                          'available_commands_update', 'config_option_update', 'notice', 'plan_update',
@@ -51,6 +54,9 @@ _DEFERRED_TOOL = 'DeferExecuteTool'
 TOOL_PERMISSION_EVIDENCE_WAIT_SECONDS = 1.0
 _TOOL_UPDATE_TYPES = ('tool_call', 'tool_call_update')
 _PERMISSION_REASONS = ('missing_tool_evidence', 'subject_mismatch', 'option_unavailable', 'outside_tool_scope')
+_PERMISSION_DETAILS = ('turn_identity', 'subject_shape', 'subject_metadata', 'sandbox_subject',
+                       'tool_update_conflict_or_terminal', 'deferred_envelope', 'tool_name', 'tool_arguments')
+_TOOL_DISPLAY_METADATA = ('codebuddy.ai/traceId', 'codebuddy.ai/timestamp')
 
 
 def safe_failed_frame(value):
@@ -67,18 +73,35 @@ def safe_failed_frame(value):
         detail = value.get('rpc_error_detail')
         if detail in _RPC_ERROR_DETAILS:
             result['rpc_error_detail'] = detail
+        source = value.get('rpc_error_source')
+        if source in _RPC_ERROR_SOURCES:
+            result['rpc_error_source'] = source
+            system_code = value.get('rpc_system_code')
+            if source == 'sdk_exception' and system_code in _RPC_SYSTEM_CODES:
+                result['rpc_system_code'] = system_code
     if result['kind'] == 'prompt_ack_missing_fields':
         fields = value.get('missing_fields')
         if type(fields) in (list, tuple):
             result['missing_fields'] = [field for field in _PROMPT_ACK_FIELDS if field in fields]
     if result['kind'] == 'tool_permission_denied' and value.get('permission_reason') in _PERMISSION_REASONS:
         result['permission_reason'] = value['permission_reason']
+        if value.get('permission_detail') in _PERMISSION_DETAILS:
+            result['permission_detail'] = value['permission_detail']
     if result['kind'] == 'invalid_notification' and result.get('method') == 'session/update':
         stage = value.get('update_stage')
         if stage in _UPDATE_STAGES:
             result['update_stage'] = stage
             kind = value.get('update_type')
             result['update_type'] = kind if kind in _SESSION_UPDATE_TYPES else 'other'
+            state = value.get('state_update')
+            if kind == 'state_update' and isinstance(state, dict):
+                result['state_update'] = {
+                    'state': state['state'] if state.get('state') in (*WORK_STATES, 'missing') else 'other',
+                    'stop_reason': (state['stop_reason'] if state.get('stop_reason') in (*TURN_STOP_REASONS, 'missing')
+                                    else 'other'),
+                    'has_request_id': state.get('has_request_id') is True,
+                    'after_terminal': state.get('after_terminal') is True,
+                }
     return result
 
 
@@ -113,6 +136,16 @@ def string(v):
 def root_turn_metadata(value, run):
     return (type(value) is dict and string(run) and value.get(REQUEST_ID) == run
             and value.get(ROOT_ID, run) == run and SUBAGENT not in value)
+
+
+def _resolved_client_tool(name, arguments):
+    if name == _DEFERRED_TOOL:
+        if not keys(arguments, ('toolName', 'params')):
+            return None
+        name, arguments = arguments['toolName'], arguments['params']
+    if not string(name) or name == _DEFERRED_TOOL or not valid_arguments(arguments):
+        return None
+    return {'name': name, 'arguments': arguments}
 
 
 def product(v, *, version='5.9.3'):
@@ -332,6 +365,10 @@ class PublicSfeSession:
                 detail = self._rpc_error_detail(error['code'], error['message'])
                 if detail is not None:
                     details['rpc_error_detail'] = detail
+                data = error.get('data')
+                if type(data) is dict:
+                    details['rpc_error_source'] = data.get('native-harness/error-source')
+                    details['rpc_system_code'] = data.get('native-harness/system-code')
                 return self._fail_frame('rpc_error', method, reason='rpc_error', **details)
             check(keys(v, ('jsonrpc', 'id', 'result')))
             self._pending.pop(v['id'])
@@ -353,7 +390,8 @@ class PublicSfeSession:
                         if self.coordinator.fault == 'TURN_INDETERMINATE' and reducer.fault != 'INVALID_ACK':
                             return self._fail_frame('invalid_notification', 'session/update',
                                                     update_stage='turn_reducer',
-                                                    update_type=reducer.failed_update_kind)
+                                                    update_type=reducer.failed_update_kind,
+                                                    state_update=reducer.failed_state_update)
                     return self._fail_frame(kind, method)
                 return self.poll_tool_permission() if method == 'session/prompt' else ()
             check(not self.failure_code and self.tick())
@@ -373,11 +411,12 @@ class PublicSfeSession:
                 self._check_account(r)
                 self._account = True
                 return (self._request('auth/status', {}),)
-            check(method == 'auth/status' and keys(r, ('authenticated',), ('message', '_meta')) and meta(r)
+            if method != 'auth/status':
+                return self._other_bootstrap_response(method, r)
+            check(keys(r, ('authenticated',), ('message', '_meta')) and meta(r)
                   and type(r['authenticated']) is bool and (r.get('message') is None or type(r['message']) is str))
             self._check_auth_status(r['authenticated'])
-            self._ready = True
-            return ()
+            return self._after_auth_status()
         except FrameDecodeError as failure:
             return self._fail_frame(failure.kind)
         except (ContractError, ProjectionError, ValueError, TypeError, OverflowError, RecursionError):
@@ -385,6 +424,13 @@ class PublicSfeSession:
                 return self._fail_frame(kind, method, update_stage='envelope',
                                         update_type=_session_update_type(v.get('params')))
             return self._fail_frame(kind, method)
+
+    def _after_auth_status(self):
+        self._ready = True
+        return ()
+
+    def _other_bootstrap_response(self, method, result):
+        check(False)
 
     def _incoming(self, v):
         if v['method'] == '$/cancel_request':
@@ -434,8 +480,10 @@ class PublicSfeSession:
             self.coordinator.update(projected)
             if self.coordinator.fault:
                 stage = 'turn_reducer' if self.coordinator.fault == 'TURN_INDETERMINATE' else 'coordinator'
+                reducer = self.coordinator.reducer
                 return self._fail_frame('invalid_notification', v['method'], update_stage=stage,
-                                        update_type=update_type)
+                                        update_type=update_type,
+                                        state_update=reducer.failed_state_update if reducer is not None else None)
             if self.mcp_handoff and self.coordinator.phase == 'running':
                 self._remember_tool_call(projected)
         return self.poll_tool_permission()
@@ -457,16 +505,32 @@ class PublicSfeSession:
             return  # A settled or conflicting call cannot return to pending.
         name = metadata.get(_TOOL_NAME)
         blocked = bool(update.get('locations') or metadata.get('codebuddy.ai/sandboxIntercept'))
-        if (blocked or update.get('status') not in (None, 'pending')
-                or prior is not None and (name not in (None, prior['name'])
-                    or update.get('name') not in (None, prior['name'])
-                    or 'rawInput' in update and not same_arguments(update['rawInput'], prior['arguments']))):
+        if blocked or update.get('status') not in (None, 'pending'):
             self._mcp_tool_updates[key] = None
             return
-        if (metadata.get(_TOOL_ARGUMENTS_COMPLETE) is True and update.get('status') == 'pending'
-                and string(name) and update.get('name') in (None, name)
-                and valid_arguments(update.get('rawInput')) and not blocked):
-            self._mcp_tool_updates[key] = {'name': name, 'arguments': update['rawInput']}
+        if metadata.get(_TOOL_ARGUMENTS_COMPLETE) is not True:
+            if prior is not None and 'rawInput' in update:
+                snapshot = _resolved_client_tool(name or prior['name'], update['rawInput'])
+                if (metadata.get(_TOOL_ARGUMENTS_COMPLETE) is False or snapshot is None
+                        or snapshot['name'] != prior['name']
+                        or not same_arguments(snapshot['arguments'], prior['arguments'])):
+                    # Wait for complete input after a partial replacement.
+                    prior['ready'] = False
+            return
+        if 'rawInput' not in update:
+            # Sparse notifications are supplemental and cannot supply new approval evidence.
+            return
+        if not string(name) or update.get('status') is None and prior is None:
+            if prior is not None:
+                prior['ready'] = False
+            return
+        call = _resolved_client_tool(name, update['rawInput'])
+        if (call is None or update.get('name') not in (None, name, call['name'])
+                or prior is not None and (call['name'] != prior['name']
+                    or not same_arguments(call['arguments'], prior['arguments']))):
+            self._mcp_tool_updates[key] = None
+            return
+        self._mcp_tool_updates[key] = {**call, 'ready': True}
 
     def _permission_rejection(self, params):
         run = self.coordinator.reducer.run_id
@@ -474,39 +538,47 @@ class PublicSfeSession:
         tool = subject.get('toolCall') if type(subject) is dict and subject.get('type') == 'tool_call' else None
         metadata = params.get('_meta')
         identity = metadata.get(REQUEST_ID) if type(metadata) is dict else None
-        if (not root_turn_metadata(metadata, run or identity) or type(tool) is not dict
-                or not string(tool.get('toolCallId')) or tool.get('locations')
-                or not valid_arguments(tool.get('rawInput'))
-                or tool.get('_meta') is not None and not keys(tool['_meta'], (_TOOL_NAME,))):
-            return 'subject_mismatch'
+        if not root_turn_metadata(metadata, run or identity):
+            return 'subject_mismatch', 'turn_identity'
+        if type(tool) is not dict or not string(tool.get('toolCallId')) or not valid_arguments(tool.get('rawInput')):
+            return 'subject_mismatch', 'subject_shape'
+        tool_meta = tool.get('_meta')
+        if tool.get('locations') or isinstance(tool_meta, dict) and tool_meta.get('codebuddy.ai/sandboxIntercept'):
+            return 'subject_mismatch', 'sandbox_subject'
+        if tool_meta is not None and (not keys(tool_meta, (_TOOL_NAME,), _TOOL_DISPLAY_METADATA)
+                or not string(tool_meta[_TOOL_NAME])):
+            return 'subject_mismatch', 'subject_metadata'
         options = params.get('options')
         if (type(options) is not list or not 1 <= len(options) <= 32
                 or not all(type(option) is dict and string(option.get('optionId')) for option in options)
                 or sum(option.get('kind') == 'allow_once' for option in options) != 1
                 or [option.get('kind') for option in options if option['optionId'] == 'allow_once'] != ['allow_once']):
-            return 'option_unavailable'
-        # beta.16 only includes the canonical name in the reverse request if
-        # extra SDK metadata exists. An independent, complete update is required.
+            return 'option_unavailable', None
+        # The SDK may omit the name from the permission request. Require
+        # independent, complete evidence from the same WorkBuddy turn.
         key = (run, tool['toolCallId'])
         if key not in self._mcp_tool_updates:
-            return 'missing_tool_evidence'
+            return 'missing_tool_evidence', None
         update = self._mcp_tool_updates[key]
         if update is None:
-            return 'subject_mismatch'
-        name, arguments = update['name'], update['arguments']
-        # beta.16 publishes the dispatcher and its envelope in tool_call_update,
-        # then asks for permission to run the resolved MCP tool with its inner input.
-        if name == _DEFERRED_TOOL:
-            if not keys(arguments, ('toolName', 'params')) or not string(arguments['toolName']):
-                return 'subject_mismatch'
-            name, arguments = arguments['toolName'], arguments['params']
-        if ((tool.get('_meta') is not None and tool['_meta'][_TOOL_NAME] != name)
-                or tool.get('name') not in (None, name)
-                or not same_arguments(tool['rawInput'], arguments)):
-            return 'subject_mismatch'
-        if not self.mcp_handoff.authorize_once(name, tool['rawInput']):
-            return 'outside_tool_scope'
-        return None
+            return 'subject_mismatch', 'tool_update_conflict_or_terminal'
+        if not update['ready']:
+            return 'missing_tool_evidence', None
+        declared_names = [name for name in (tool.get('name'), (tool_meta or {}).get(_TOOL_NAME)) if name is not None]
+        args = tool['rawInput']
+        if _DEFERRED_TOOL in declared_names:
+            resolved = _resolved_client_tool(_DEFERRED_TOOL, args)
+            if resolved is None:
+                return 'subject_mismatch', 'deferred_envelope'
+            args = resolved['arguments']
+            declared_names = [resolved['name'] if name == _DEFERRED_TOOL else name for name in declared_names]
+        if any(name != update['name'] for name in declared_names):
+            return 'subject_mismatch', 'tool_name'
+        if not same_arguments(args, update['arguments']):
+            return 'subject_mismatch', 'tool_arguments'
+        if not self.mcp_handoff.authorize_once(update['name'], args, tool['toolCallId']):
+            return 'outside_tool_scope', None
+        return None, None
 
     def _tool_permission(self, rpc_id, params):
         if self._waiting_tool_permission is not None:
@@ -528,14 +600,14 @@ class PublicSfeSession:
             return self._finish_tool_permission('missing_tool_evidence', cancel_turn=False)
         if self.coordinator.clock() >= expires:
             return self._finish_tool_permission('missing_tool_evidence')
-        reason = self._permission_rejection(params)
-        return () if reason == 'missing_tool_evidence' else self._finish_tool_permission(reason)
+        reason, detail = self._permission_rejection(params)
+        return () if reason == 'missing_tool_evidence' else self._finish_tool_permission(reason, detail=detail)
 
     def _permission_reply(self, rpc_id, reason):
         result = {'outcome': 'cancelled'} if reason else {'outcome': 'selected', 'optionId': 'allow_once'}
         return self._emit(dict(jsonrpc='2.0', id=rpc_id, result={'outcome': result}))
 
-    def _finish_tool_permission(self, reason, *, cancel_turn=True):
+    def _finish_tool_permission(self, reason, *, detail=None, cancel_turn=True):
         if self._waiting_tool_permission is None:
             return ()
         rpc_id, _, _ = self._waiting_tool_permission
@@ -547,7 +619,7 @@ class PublicSfeSession:
         self.mcp_handoff.seal()
         if self._first_failed_frame is None:
             self._first_failed_frame = safe_failed_frame({'kind': 'tool_permission_denied',
-                'method': 'session/request_permission', 'permission_reason': reason})
+                'method': 'session/request_permission', 'permission_reason': reason, 'permission_detail': detail})
         # The reverse reply does not close the turn. Wait for this turn's own
         # terminal update and insertion receipt before reporting a final error.
         return (response, *(self._command('cancel', cleanup=True) if cancel_turn else ()))

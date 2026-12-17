@@ -556,6 +556,12 @@ class ManagedProfile:
                 (self.state == 'login_started' and state not in ('fresh', 'login_started')))
         self._replace(state, confirmed_account_digest)
 
+    @_api
+    def begin_login_renewal(self, expected_account_digest):
+        require(self.policy == WORKBUDDY_POLICY and self.state == 'authenticated_confirmed'
+                and self.expected_account_digest == expected_account_digest)
+        self._replace('login_started', None)
+
     def _replace(self, state, digest, *, before_mark=None, full_readback=True):
         self.verify()
         data = dict(self._data, state=state, confirmed_account_digest=digest)

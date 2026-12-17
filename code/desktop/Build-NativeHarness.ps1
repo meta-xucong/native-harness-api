@@ -23,9 +23,12 @@ if ($LASTEXITCODE -ne 0) { throw 'Native Harness desktop compilation failed.' }
 Copy-Item -LiteralPath (Join-Path $source 'NativeHarness.exe.config') -Destination $directory
 Copy-Item -LiteralPath (Join-Path $source 'README.md') -Destination $directory
 Copy-Item -LiteralPath (Join-Path $source 'native-desktop.example.json') -Destination $directory
+Copy-Item -LiteralPath (Join-Path $source '../../blueprint/WORKBUDDY-LOGIN-STATUS.md') -Destination $directory
 $management = New-Item -ItemType Directory -Path (Join-Path $directory 'management')
 $module = New-Item -ItemType Directory -Path (Join-Path $management.FullName 'native_harness_api')
-foreach ($name in @('public_harness_auth_status.py', 'workbuddy_auth_console.py')) {
+foreach ($name in @('public_harness_auth_status.py', 'workbuddy_auth_console.py', 'workbuddy_account_actions.py',
+                    'public_harness_login.py', 'public_harness_login_protocol.py', 'public_harness_catalog_protocol.py',
+                    'public_harness_runtime_assets.py', 'workbuddy_named_pipe.mjs', 'workbuddy_agent_usage.mjs')) {
     Copy-Item -LiteralPath (Join-Path $source "../tools/$name") -Destination $management.FullName
 }
 Copy-Item -LiteralPath (Join-Path $source '../src/native_harness_api/public_sfe_session.py') -Destination $module.FullName

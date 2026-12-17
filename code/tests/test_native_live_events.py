@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import Mock
 from native_harness_api.native_live_events import LiveEventPump, checked_event
 from native_harness_api.bridge_client import NodeClient
+from native_harness_api.errors import ChannelError
 from native_harness_api.public_sfe_adapter import PublicSfeAdapter
 from native_harness_api.stage_timing import trace_task
 from test_public_sfe_adapter import B, G, task, success
@@ -163,6 +164,16 @@ class LiveEventsTests(unittest.TestCase):
         for key,value in (('remote_task_id','other'),('event_seq',True),('accepted',1),('extra','x')):
             bad=copy.deepcopy(ack);bad[key]=value;client.http.request.return_value=bad
             with self.assertRaises(Exception):client.event('t','c','g',1,{'type':'text_snapshot','text':'a'})
+
+    def test_event_replay_is_bounded_to_transport_uncertainty(self):
+        for code, status, attempts in (('BRIDGE_TRANSPORT_UNCERTAIN', 504, 2), ('harness_event_conflict', 409, 1)):
+            with self.subTest(code=code):
+                client = NodeClient('http://127.0.0.1:8000', 'x'*32)
+                client.http.request = Mock(side_effect=ChannelError(code, status))
+                with self.assertRaises(ChannelError) as error:
+                    client.event('t', 'c', 'g', 5, {'type': 'text_delta', 'text': 'a'})
+                self.assertEqual(error.exception.code, code)
+                self.assertEqual(client.http.request.call_count, attempts)
 
     def test_live_delivery_before_native_return_no_replay(self):
         with tempfile.TemporaryDirectory() as root:

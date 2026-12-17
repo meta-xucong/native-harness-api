@@ -1,10 +1,11 @@
 """Native Ledger/Provider sockets and durable FakeHarness, never vendor execution."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -13,15 +14,17 @@ from urllib.parse import urlsplit
 
 from native_harness_api.adapters import FakeHarness
 from native_harness_api.bridge_client import BridgeClient, NodeClient
-from native_harness_api.contracts import Binding
+from native_harness_api.contracts import Binding, digest
 from native_harness_api.facade import Service
 from native_harness_api.ledger_contract import HarnessConfig, HarnessBinding
 from native_harness_api.ledger_http import LedgerHTTP
 from native_harness_api.ledger_store import NativeLedger
 from native_harness_api.node import Journal, NodePolicy, Runner
 from native_harness_api.openai_provider import OpenAIProvider
+from native_harness_api.public_sfe_adapter import PublicSfeAdapter
 from native_harness_api.runtime import node_tick
 from test_native_ledger_http import http_server
+from test_public_sfe_adapter import success
 
 
 class OpenAIProviderLedgerTests(unittest.TestCase):
@@ -90,6 +93,71 @@ class OpenAIProviderLedgerTests(unittest.TestCase):
             response.close()
             conn.close()
 
+    def test_fifth_event_lost_before_ledger_keeps_the_original_execution(self):
+        self._check_fifth_event_timeout(committed_before_loss=False)
+
+    def test_fifth_event_lost_ack_keeps_the_original_ledger_event(self):
+        self._check_fifth_event_timeout(committed_before_loss=True)
+
+    def _check_fifth_event_timeout(self, *, committed_before_loss):
+        self.provider.wait_seconds = 6
+        client = self.runner.client
+        transport = client.http.opener.open
+        send_event = client.event
+        events = [{'type': 'native_status', 'state': 'running'},
+                  *({'type': 'text_delta', 'text': piece} for piece in ('a', 'n', 's', 'wer')),
+                  {'type': 'native_status', 'state': 'idle', 'stop_reason': 'end_turn'}]
+        receipts = [threading.Event() for _ in events]
+        native_calls, event_attempts, fifth_requests = [], [], []
+
+        def lose_ack(request, **kwargs):
+            if request.selector.endswith('/harness-event'):
+                seq = json.loads(request.data)['event_seq']
+                event_attempts.append(seq)
+                if seq == 5:
+                    fifth_requests.append((request.selector, request.data, kwargs['timeout']))
+                    if len(fifth_requests) == 1:
+                        if committed_before_loss:
+                            with transport(request, **kwargs) as response:
+                                self.assertEqual(response.status, 200)
+                                response.read()
+                        raise TimeoutError('fixture event ACK timed out')
+            return transport(request, **kwargs)
+
+        def acknowledge(task_id, claim_id, grant_id, seq, event):
+            result = send_event(task_id, claim_id, grant_id, seq, event)
+            receipts[seq-1].set()
+            return result
+
+        def invoke(**options):
+            native_calls.append(1)
+            for seq, event in enumerate(events):
+                if not options['on_event'](event) or not receipts[seq].wait(1.5):
+                    return {'fault': 'SYNTHETIC_EVENT_DELIVERY_STOP'}
+            return success()
+
+        self.runner.adapter = PublicSfeAdapter(self.fake.root, binding=self.binding, invoke=invoke)
+        with (patch.object(client.http.opener, 'open', side_effect=lose_ack),
+              patch.object(client, 'event', side_effect=acknowledge), self.pumping()):
+            status, reply = self.read('ack-timeout', stream=True)
+
+        self.assertEqual(status, 200)
+        self.assertTrue(reply.endswith('data: [DONE]\n\n'), reply)
+        chunks = [json.loads(line[6:]) for line in reply.splitlines() if line.startswith('data: {')]
+        self.assertEqual(''.join(choice['delta'].get('content', '')
+                                 for chunk in chunks for choice in chunk['choices']), 'answer')
+        self.assertEqual(event_attempts, [1, 2, 3, 4, 5, 5, 6])
+        self.assertEqual(fifth_requests[0], fifth_requests[1])
+        self.assertEqual(fifth_requests[0][2], 5)
+        self.assertEqual(native_calls, [1])
+        finished, = self.runner.journal.records()
+        self.assertTrue(finished['acknowledged'])
+        self.assertEqual(finished['outcome'], 'succeeded')
+        with closing(sqlite3.connect(self.store.path.as_uri() + '?mode=ro', uri=True)) as db:
+            saved = db.execute('SELECT producer_seq FROM harness_events WHERE task_id=? AND producer_seq IS NOT NULL '
+                               'ORDER BY seq', (finished['task_id'],)).fetchall()
+        self.assertEqual(saved, [(seq,) for seq in range(1, 7)])
+
     def test_concurrent_observers_leave_node_store_capacity(self):
         entered, release = threading.Event(), threading.Event()
         original = self.store.get_task_by_origin
@@ -114,7 +182,7 @@ class OpenAIProviderLedgerTests(unittest.TestCase):
                     others = [pool.submit(self.read, 'concurrent') for _ in range(3)]
                     for future in others:
                         status, body = future.result(timeout=3)
-                        self.assertEqual(status, 503)
+                        self.assertEqual(status, 409)
                         self.assertEqual(body['error']['code'], 'PROVIDER_BUSY')
                     release.set()
                     self.assertEqual(first.result(timeout=5)[0], 200)
@@ -123,6 +191,41 @@ class OpenAIProviderLedgerTests(unittest.TestCase):
         self.assertEqual(self.fake.start_count, 1)
         self.assertEqual(self.read('concurrent')[0], 200)
         self.assertEqual(self.fake.start_count, 1)
+
+    def test_occupied_slot_is_a_conflict_while_busy_or_available(self):
+        release = threading.Event()
+        stream = self.provider._stream
+
+        def paused_observation(*args):
+            frames = stream(*args)
+            yield next(frames)
+            if not release.wait(5):
+                raise AssertionError('original observation was not released')
+            yield from frames
+
+        with patch.object(self.provider, '_stream', paused_observation):
+            connection, response = self.send('occupied', stream=True)
+            try:
+                self.assertEqual(response.status, 200)
+                self.assertIn(b'"role":"assistant"', response.readline())
+                for state in ('busy', 'available'):
+                    with self.subTest(state=state):
+                        self.runner.client.heartbeat(state, [digest(self.binding.wire())])
+                        status, body = self.read('rejected-' + state)
+                        self.assertEqual(status, 409)
+                        self.assertEqual(body['error']['code'], 'PROVIDER_BUSY')
+                self.assertEqual(self.fake.start_count, 0)
+                with self.pumping():
+                    release.set()
+                    self.assertTrue(response.read().endswith(b'data: [DONE]\n\n'))
+                self.assertEqual(self.fake.start_count, 1)
+                with self.pumping():
+                    self.assertEqual(self.read('next')[0], 200)
+                self.assertEqual(self.fake.start_count, 2)
+            finally:
+                release.set()
+                response.close()
+                connection.close()
 
     def test_bearer_without_private_headers_executes(self):
         with self.pumping():

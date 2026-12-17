@@ -6,8 +6,8 @@ import json
 import re
 from .errors import ChannelError
 from .workbuddy_chat import MAX_REQUESTED_OUTPUT, MAX_WORKBUDDY_REQUEST_BYTES, OUTPUT_LIMIT_FIELD
-from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, TOOL_ERRORS, TOOL_REQUEST_FIELDS,
-                                    allow_client_tools, client_call_id, valid_parent, valid_tool_request)
+from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, TOOL_ERRORS, TOOL_PERMISSION_REASONS, TOOL_REQUEST_FIELDS,
+                                    allow_client_tools, client_call_id, result_proposals, valid_parent, valid_tool_request)
 from .workbuddy_token_usage import MAX_USAGE_WIRE_BYTES, METERED_MODELS, measured_usage, openai_usage
 
 CONTRACT = "harness.invoke.v1"
@@ -196,7 +196,7 @@ def pre_prompt_abort_result(session_opened):
                                  'session_close_acknowledged': session_opened}}
 
 
-def completion(task):
+def completion(task, *, proposal_index=0):
     result = task.get("result")
     if task.get("result_expired"):
         raise ChannelError("RESULT_EXPIRED", 410, accepted=True)
@@ -209,7 +209,9 @@ def completion(task):
         if result.get("code") == "TASK_EXPIRED":
             raise ChannelError("TASK_EXPIRED", 410, accepted=True)
         if result.get('code') in TOOL_ERRORS:
-            raise ChannelError(result['code'], accepted=True)
+            reason = result.get('tool_error_reason')
+            raise ChannelError(result['code'], 422, accepted=True,
+                               reason=reason if type(reason) is str and reason in TOOL_PERMISSION_REASONS else None)
         raise ChannelError("NATIVE_EMPTY_RESULT" if result.get("code") == "NATIVE_EMPTY_RESULT" else
                            "NATIVE_MODEL_MISMATCH" if result.get("code") == "MODEL_MISMATCH" else "NATIVE_FAILED", accepted=True)
     if result["outcome"] == "cancelled":
@@ -224,11 +226,17 @@ def completion(task):
         if evidence.get("selected") != binding["native_model"] or evidence.get("reported") != binding["native_model"]:
             raise ChannelError("NATIVE_MODEL_MISMATCH", accepted=True)
         blocks = result["output_blocks"]
-        proposal = result.get('client_tool_call')
-        if proposal is not None and (blocks != [] or result.get('liveness') != 'stopped_confirmed'
-                or native != {'confirmed': True} or not allow_client_tools(task['request']['client_request'], proposal)):
+        try:
+            proposals = result_proposals(result)
+        except ValueError:
+            raise ChannelError('NATIVE_INVALID_RESULT', accepted=True) from None
+        if proposals and (blocks != [] or result.get('liveness') != 'stopped_confirmed'
+                or native != {'confirmed': True} or not all(
+                    allow_client_tools(task['request']['client_request'], call) for call in proposals)):
             raise ChannelError('NATIVE_INVALID_RESULT', accepted=True)
-        if not isinstance(blocks, list) or (not blocks and proposal is None) or len(blocks) > 32:
+        if proposal_index and not 0 < proposal_index < len(proposals):
+            raise ChannelError('CLIENT_TOOL_RESULT_MISMATCH', 409, accepted=False)
+        if not isinstance(blocks, list) or (not blocks and not proposals) or len(blocks) > 32:
             raise ChannelError("NATIVE_EMPTY_RESULT", accepted=True)
         texts, refusals = [], []
         for block in blocks:
@@ -243,21 +251,24 @@ def completion(task):
         if refusals:
             message["refusal"] = "".join(refusals)
         finish = 'length' if native.get('stop_reason') == 'max_tokens' else 'stop'
-        if proposal is not None:
-            message['tool_calls'] = [{'id': client_call_id(task['remote_task_id']), 'type': 'function',
+        if proposals:
+            proposal = proposals[proposal_index]
+            message['tool_calls'] = [{'id': client_call_id(task['remote_task_id'], proposal_index), 'type': 'function',
                 'function': {'name': proposal['name'], 'arguments': canonical(proposal['arguments'])}}]
             finish = 'tool_calls'
         response = {"id": "chatcmpl-" + task["remote_task_id"], "object": "chat.completion",
                     "created": task["created"], "model": binding["model_alias"],
                     "choices": [{"index": 0, "message": message, "finish_reason": finish}]}
         usage = result.get("usage")
-        if usage != {"state": "unknown"}:
+        if proposal_index == 0 and usage != {"state": "unknown"}:
             if (binding['native_model'] not in METERED_MODELS or result.get('liveness') != 'stopped_confirmed'
                     or result.get('model_evidence') != {'selected': binding['native_model'],
                                                         'reported': binding['native_model']}
                     or not measured_usage(usage, model=binding['native_model'])):
                 raise ChannelError("NATIVE_INVALID_RESULT", accepted=True)
             response['usage'] = openai_usage(usage)
+        if proposal_index:
+            response['id'] += '-tool-' + str(proposal_index+1)
         if len(canonical(response).encode()) > MAX_RESULT_WIRE_BYTES:
             raise ChannelError("RESULT_TOO_LARGE", accepted=True)
         return response

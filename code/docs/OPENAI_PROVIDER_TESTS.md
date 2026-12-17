@@ -20,6 +20,10 @@
 
 工具提案和续接分别对照输入、输出、缓存读和非零缓存写。模拟 WorkBuddy 为每次模型请求重复发送用量更新，Native 应各入账一次。原版 Sub2API 的固定 Go 转发器与原版 DSH 各自断言两份用量；同键非流式回读只返回原本的续接用量。
 
+工具夹具还在首个 SSE 响应打开后经原版 Sub2API 发出一个重叠请求。新请求收到 `409 PROVIDER_BUSY`，原版 DSH 通过等待状态跨过缩短的空闲时限，收到原工具提案和 `[DONE]`。同一工具调用 ID 回传后得到 `42`。普通 HTTP 客户端携带原工具历史回读同一次续接，历史里的 Native 等待状态不改变账本身份。
+
+在 `--client-tools` 命令末尾加 `--large-dsh-round fixed` 验证超过 64 KiB 的静默工具回合。比例缩短后的首条等待状态经过原版网关到达 DSH，两段均须收到 `[DONE]`，并核对一次工具执行和同 ID 回传。旧 `ed70ac0` 源码用同一夹具的 `--large-dsh-round baseline` 分支复现收到有效状态前超时，临时账本仍按原任务完成。
+
 模拟首轮先发固定 beta.16 形状的 `tool_call` 和 `session/request_permission`，收到 `allow_once` 后才发出 MCP 提案。权限专项回放覆盖未列目录、跨轮次、跨工具、子智能体、参数不符、沙箱元数据、永久权限选项、已经结束的工具调用及插入回执延迟。拒绝分支等待同一轮终态，清理证据缺失时保持未决。固定包 `lib/session/server-interactions.js` 的内存调用另外核对了请求形状和临时许可语义。这个测试没有启动账号会话或模型。
 
 本轮权限、会话、Provider 和账本专项共 172 项通过。原版 DSH 与 Sub2API 转发串联同时覆盖正常提案与无关 MCP 请求。无关请求收到 `CLIENT_TOOL_PERMISSION_DENIED`，原工具执行次数仍为一次，隔离账本恢复空槽。
@@ -110,4 +114,4 @@ Windows本机执行：本云不可运行，相应60项skip，须看精确提交C
 
 把生成的 `sdk-tool-receipts.json` 传给 `integration/run_native_provider_chain.py --client-tools --sdk-tool-receipts <回执文件>`，其余参数沿用原版 Sub2API、原版 DSH 的隔离串联。SDK 回执经测试夹具回放给 Native，分别检查任务账本、DSH 显示和两段 SSE 终止。使用原版 Sub2API 的 `RecordUsage` 及内存账户存储，按固定的虚构四档单价核对每笔扣费。
 
-改用 `--client-tools --agentserver-sdk <SDK 根目录> --agentserver-product <Product 文件>` 可以运行直接采集验收。合成账号通过官方外部 provision 创建，测试入口按 Native 的托管读回形状提供该合成身份。官方 Harness 负责两段工具会话，Native relay 和 AgentServer 观察器在执行时把回执送进 Node。首段通过新版 `ToolSearch`、`DeferExecuteTool` 完成工具提案，续接读取 DSH 回传的 `42`。标题调用属于独立会话，四笔前台模型请求 ID 和回环 HTTP ID 逐笔相等。逻辑账本和 journal 保存在测试目录。
+改用 `--client-tools --agentserver-sdk <SDK 根目录> --agentserver-product <Product 文件>` 可以运行直接采集验收。合成账号通过官方外部 provision 创建，测试入口按 Native 的托管读回形状提供该合成身份。官方 Harness 负责两段工具会话，Native relay 和 AgentServer 观察器在执行时把回执送进 Node。首段确认单个小型 MCP 工具直接出现在首个模型请求中，然后按一次性授权提案，省掉一笔 `ToolSearch` 模型请求。续接读取 DSH 回传的 `42`。标题调用属于独立会话，三笔前台模型请求 ID 和回环 HTTP ID 分段逐笔相等。逻辑账本和 journal 保存在测试目录。

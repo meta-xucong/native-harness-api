@@ -14,15 +14,16 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from time import perf_counter
 
 from .contracts import (Binding, Identity, NodeOffer, MAX_RESULT_BYTES, PRE_PROMPT_ABORTED,
                         canonical, checked_task, digest, identifier, normalize_request,
                         pre_prompt_abort_result)
 from .workbuddy_chat import OUTPUT_LIMIT_FIELD
-from .workbuddy_tool_contract import TOOL_ERRORS, allow_client_tools
+from .workbuddy_tool_contract import TOOL_ERRORS, TOOL_PERMISSION_REASONS, allow_client_tools, result_proposals
 from .workbuddy_token_usage import METERED_MODELS, measured_usage
 from .errors import ChannelError
-from .stage_timing import timed_stage, trace_task
+from .stage_timing import record_stage, timed_stage, trace_task
 from .text_adapters import TEXT_ALIAS_PREFIXES
 
 
@@ -300,22 +301,26 @@ class Runner:
         if not isinstance(evidence, dict) or set(evidence) != {'selected', 'reported'}:
             raise ValueError('Invalid native model evidence')
         code = value.get('code')
-        proposal = value.get('client_tool_call')
-        if proposal is not None and (blocks or result['outcome'] != 'succeeded' or result['liveness'] != 'stopped_confirmed'
+        proposals = result_proposals(value)
+        if proposals and (blocks or result['outcome'] != 'succeeded' or result['liveness'] != 'stopped_confirmed'
                 or result['native_completion'] != {'confirmed': True}
-                or not allow_client_tools(task['request']['client_request'], proposal)):
+                or not all(allow_client_tools(task['request']['client_request'], call) for call in proposals)):
             raise ValueError('Invalid WorkBuddy client tool proposal')
         if evidence['selected'] != expected or evidence['reported'] != expected:
             result.update(outcome='failed', output_blocks=[])
             code = 'MODEL_MISMATCH'
-        elif proposal is not None:
-            result['client_tool_call'] = proposal
+        elif proposals:
+            result['client_tool_call' if len(proposals) == 1 else 'client_tool_calls'] = (
+                proposals[0] if len(proposals) == 1 else proposals)
         elif result['outcome'] == 'succeeded' and not any(b['text'].strip() for b in blocks):
             result.update(outcome='failed', output_blocks=[])
             code = 'NATIVE_EMPTY_RESULT'
         if result['outcome'] == 'failed':
             result['usage'] = {'state': 'unknown'}
             result['code'] = code if code in {'MODEL_MISMATCH', 'NATIVE_EMPTY_RESULT'} | TOOL_ERRORS else 'NATIVE_FAILED'
+            reason = value.get('tool_error_reason')
+            if result['code'] == 'CLIENT_TOOL_PERMISSION_DENIED' and type(reason) is str and reason in TOOL_PERMISSION_REASONS:
+                result['tool_error_reason'] = reason
         return result
 
     def _observe(self, record, liveness='unknown', code='EXECUTION_UNCERTAIN'):
@@ -399,12 +404,15 @@ class Runner:
                     if report_readiness:
                         self._report_attention()
                     raise
+            ready_started = perf_counter() if self.trace_timing and report_readiness else None
             if report_readiness:
                 self.client.heartbeat('available', [digest(b.wire()) for b in self.policy.bindings])
+            offer_started = perf_counter() if self.trace_timing else None
             if wait_for_task and getattr(self.client, 'task_wait_supported', False) is True:
                 offer = self.client.next_task(wait=True)
             else:
                 offer = self.client.next_task()
+            offer_finished = perf_counter() if offer_started is not None else None
             if offer is None:
                 return {'outcome': 'idle'}
             task = self.policy.validate_offer(offer)
@@ -412,6 +420,10 @@ class Runner:
             if self.journal.get(task_id):
                 return {'outcome': 'replayed', 'code': 'ALREADY_CONSUMED'}
             with trace_task(task_id, enabled=self.trace_timing):
+                if ready_started is not None:
+                    record_stage('node.readiness_heartbeat', elapsed_ms=(offer_started - ready_started) * 1000)
+                if offer_started is not None:
+                    record_stage('node.offer_wait_and_fetch', elapsed_ms=(offer_finished - offer_started) * 1000)
                 if self.resident is None:
                     return self._start_task(task, task_id, attempt_id)
                 try:

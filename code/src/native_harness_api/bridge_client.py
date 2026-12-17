@@ -8,6 +8,7 @@ import urllib.parse
 import urllib.request
 from .contracts import CONTRACT, MAX_TASK_WIRE_BYTES, TASK_WAIT_MS, NodeOffer, canonical, identifier, parse_json
 from .errors import ChannelError
+from .stage_timing import timed_stage
 
 
 def origin(value):
@@ -202,9 +203,18 @@ class NodeClient:
         event, _ = checked_event(event)
         if type(event_seq) is not int or not 1 <= event_seq <= MAX_EVENTS:
             raise ValueError("LIVE_EVENT_SEQUENCE_INVALID")
-        receipt = self.http.request("POST", f"/bridge/node/v1/tasks/{BridgeClient.key(task_id)}/harness-event",
-            {"claim_id": claim_id, "start_grant_id": grant_id, "event_seq": event_seq,
-             "event_schema_version": 2, "event": event})
+        path = f"/bridge/node/v1/tasks/{BridgeClient.key(task_id)}/harness-event"
+        payload = {"claim_id": claim_id, "start_grant_id": grant_id, "event_seq": event_seq,
+                   "event_schema_version": 2, "event": event}
+        try:
+            receipt = self.http.request("POST", path, payload)
+        except ChannelError as error:
+            if (error.code, error.status) != ("BRIDGE_TRANSPORT_UNCERTAIN", 504):
+                raise
+            # Ledger binds the exact event digest to its grant and producer sequence.
+            # Retry only this event once when the transport could not tell us whether it committed.
+            with timed_stage('node.event_ack_retry', event_seq=event_seq, event_type=event['type']):
+                receipt = self.http.request("POST", path, payload)
         expected = {"remote_task_id": task_id, "claim_id": claim_id, "start_grant_id": grant_id,
                     "event_seq": event_seq, "accepted": True}
         if receipt != expected or type(receipt.get("event_seq")) is not int or receipt.get("accepted") is not True:

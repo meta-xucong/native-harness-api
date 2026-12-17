@@ -1,4 +1,5 @@
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import sys
 from threading import Event, Thread
 import time
@@ -11,6 +12,7 @@ import json
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from native_harness_api.http_server import make_server
+from native_harness_api.harness_registry import ExecutionTarget
 from workbuddy_auth_console import WorkBuddyAuthConsole
 
 
@@ -38,8 +40,13 @@ class WorkBuddyAuthConsoleTests(unittest.TestCase):
                     return {'status': 'unavailable', 'reason': 'PROBE_DEFERRED'}
                 return read('profile', cancel)
 
-        with patch('workbuddy_auth_console.bound_target', return_value=SimpleNamespace(recipe={'account_fingerprint': 'fake'})):
-            self.console = WorkBuddyAuthConsole(app, self.controller, Path('fixture'),
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.config = Path(temp.name) / 'fixture.json'
+        self.config.write_text('{}', encoding='utf-8')
+        self.bound = ExecutionTarget({'account_fingerprint': 'fake'}, None, 'fixture')
+        with patch('workbuddy_auth_console.bound_target', return_value=self.bound):
+            self.console = WorkBuddyAuthConsole(app, self.controller, self.config,
                 resident_reader=lambda wire, fingerprint, cancel: read(wire[0], cancel),
                 profile_reader=read_profile)
         self.server = make_server(self.console)
@@ -59,6 +66,92 @@ class WorkBuddyAuthConsoleTests(unittest.TestCase):
         headers = {'Authorization': 'Bearer ' + self.token} if auth else {}
         with build_opener(ProxyHandler({})).open(Request(address, headers=headers), timeout=2) as result:
             return json.load(result)
+
+    def post(self, payload, route='/api/workbuddy-auth/actions', *, auth=True):
+        address = 'http://127.0.0.1:' + str(self.server.server_port) + route
+        headers = {'Content-Type': 'application/json'}
+        if auth:
+            headers['Authorization'] = 'Bearer ' + self.token
+        with build_opener(ProxyHandler({})).open(Request(address, data=json.dumps(payload).encode(),
+                                                       headers=headers), timeout=2) as result:
+            return json.load(result)
+
+    def operation_stage(self, stage):
+        end = time.monotonic() + 3
+        while time.monotonic() < end:
+            value = self.get()['account_operation']
+            if value and value['stage'] == stage:
+                return value
+            time.sleep(.01)
+        self.fail('Missing WorkBuddy action stage ' + stage)
+
+    def test_login_switch_logout_and_refresh_isolated_from_node_binding(self):
+        self.controller.state = 'offline'
+        self.controller.local_intent = {'paused': True}
+        self.controller.journal_summary = lambda: (0, [])
+        self.allow_read.set()
+        profile_id = 'workbuddy-managed-' + '1' * 32
+        requests = []
+
+        def login(target, directory, ui):
+            requests.append(('login', target))
+            ui.begin('confirm_account_identity', {'account': {'id': 'synthetic-user'}, 'digest': 'test'})
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                if ui.poll() is True:
+                    return profile_id
+                time.sleep(.01)
+            return None
+
+        def read(target, *_args, **_options):
+            if target.recipe.get('profile_id') == profile_id:
+                return {'status': self.vendor_state, 'observed_at': time.time()}
+            return {'status': 'signed_in', 'observed_at': time.time()}
+
+        def logout(target):
+            requests.append(('logout', target))
+            self.vendor_state = 'signed_out'
+            return {'status': self.vendor_state, 'observed_at': time.time()}
+
+        self.console.accounts.login = login
+        self.console.accounts.logout = logout
+        self.console.read_profile = read
+        with self.assertRaises(HTTPError) as denied:
+            self.post({'action': 'login'}, auth=False)
+        self.assertEqual(denied.exception.code, 401)
+        started = self.post({'action': 'login'})['account_operation']
+        confirm = self.operation_stage('confirm_account_identity')
+        self.assertEqual(started['id'], confirm['id'])
+        with self.assertRaises(HTTPError) as conflict:
+            self.post({'action': 'confirm', 'id': confirm['id'], 'prompt': 'stale', 'approve': True})
+        self.assertEqual(conflict.exception.code, 409)
+        self.post({'action': 'confirm', 'id': confirm['id'], 'prompt': confirm['prompt'], 'approve': True})
+        self.operation_stage('done')
+        picked = self.sample('signed_in')
+        self.assertEqual(picked['selected_profile'], profile_id)
+        self.assertFalse(picked['node_profile_selected'])
+        with self.assertRaises(HTTPError) as blocked:
+            self.post({'action': 'online'}, route='/api/nodes/test/control')
+        self.assertEqual(blocked.exception.code, 409)
+        self.post({'action': 'logout'})
+        self.operation_stage('done')
+        self.get('/api/workbuddy-auth/refresh')
+        self.assertEqual(self.sample('signed_out')['selected_profile'], profile_id)
+        self.post({'action': 'switch', 'profile': 'bound'})
+        self.operation_stage('done')
+        self.assertTrue(self.sample('signed_in')['node_profile_selected'])
+        self.assertEqual([action for action, _ in requests], ['login', 'logout'])
+        self.assertIs(self.console.target, self.bound)
+        self.assertEqual(self.config.read_text(encoding='utf-8'), '{}')
+
+    def test_logout_refused_while_node_running_or_old_task_pending(self):
+        self.controller.local_intent = {'paused': True}
+        self.controller.journal_summary = lambda: (1, [])
+        for state in ('working', 'offline'):
+            self.controller.state = state
+            with self.assertRaises(HTTPError) as caught:
+                self.post({'action': 'logout'})
+            self.assertEqual(caught.exception.code, 409)
 
     def sample(self, expected):
         end = time.monotonic() + 2

@@ -89,7 +89,7 @@ def verify_node_runtime_assets(assets_root, *, adapter_id=ADAPTER_ID, verify_too
             'product_config': product, 'product_version': version}
 
 
-def workbuddy_command(assets):
+def workbuddy_command(assets, *, named_pipe=True):
     adapter_id = assets.get('adapter_id')
     release = NODE_RELEASES.get(adapter_id)
     command = ([str(assets['host_node']), str(assets['launcher'])]
@@ -97,7 +97,7 @@ def workbuddy_command(assets):
     command += ['--stdio', '--strict-mcp-config', '--product-config', str(assets['product_config'])]
     if release:
         command.extend(release[1].get('host_args', ()))
-    if adapter_id in (PIPE_ADAPTER_ID, AGENT_ADAPTER_ID):
+    if named_pipe and adapter_id in (PIPE_ADAPTER_ID, AGENT_ADAPTER_ID):
         relay = Path(__file__).resolve().with_name('workbuddy_named_pipe.mjs')
         regular(relay)
         command.insert(1, str(relay))

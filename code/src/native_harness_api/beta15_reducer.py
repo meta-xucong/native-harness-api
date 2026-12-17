@@ -13,6 +13,8 @@ import time
 
 REQUEST_ID = 'codebuddy.ai/requestId'
 ERROR_UPDATE = '_codebuddy.ai/error'
+WORK_STATES = ('running', 'requires_action', 'idle', 'unknown')
+TURN_STOP_REASONS = ('end_turn', 'refusal', 'cancelled', 'max_tokens', 'max_turn_requests', 'error', ERROR_UPDATE)
 SUBAGENT = 'codebuddy.ai/subagent'
 ROOT_ID = 'codebuddy.ai/rootRequestId'
 
@@ -133,6 +135,7 @@ class SessionReducer:
         self.run_id=None;self.message_id=None;self.outcome='pending';self.fault=None
         self.terminal_reason=None;self.cancel_requested=False;self.insert_acknowledged=False
         self.failed_update_kind = None
+        self.failed_state_update = None
         self._buffer=[];self._events=0;self._bytes=0;self._messages={};self._message_bytes={};self._terminal=False
         self._error_seen=False
         self._client_tools=client_tools
@@ -257,12 +260,22 @@ class SessionReducer:
         except ContractError:self._fail('INVALID_UPDATE')
 
     def _apply_update(self, update):
+        was_terminal = self._terminal
         try:
             self._reduce(update)
         except ContractError:
             self._fail('INVALID_UPDATE')
         if self.fault:
             self.failed_update_kind = update.get('sessionUpdate')
+            if self.failed_update_kind == 'state_update':
+                state, reason, meta = update.get('state'), update.get('stopReason'), update.get('_meta')
+                self.failed_state_update = {
+                    'state': state if state in WORK_STATES else 'missing' if state is None else 'other',
+                    'stop_reason': reason if reason in TURN_STOP_REASONS else 'missing' if reason is None else 'other',
+                    'has_request_id': (isinstance(meta, dict) and isinstance(meta.get(REQUEST_ID), str)
+                                       and bool(meta[REQUEST_ID])),
+                    'after_terminal': was_terminal,
+                }
 
     def _reduce(self, update):
         if self.fault:return
@@ -312,7 +325,7 @@ class SessionReducer:
             text(error.get('message'),4096)
             if not update['willRetry']:self._error_seen=True
         elif kind=='state_update':
-            state=update.get('state');check(state in ('running','requires_action','idle','unknown'))
+            state=update.get('state');check(state in WORK_STATES)
             if state!='idle':
                 check(not self._terminal)
                 self._emit({'type':'native_status','state':state});return
@@ -323,6 +336,10 @@ class SessionReducer:
             if self._snapshot_pending:self._snapshot(force=True)
             self._terminal=True;self.terminal_reason=reason
             if reason=='cancelled':self.outcome='cancelled'
+            elif reason=='error':
+                # ACP v2 carries an optional JSON-RPC error beside the stop reason.
+                # The correlated idle transition itself confirms failure.
+                self.outcome='failed'
             elif reason==ERROR_UPDATE:
                 error=meta.get('codebuddy.ai/error')
                 check(self._error_seen or type(error) is dict and type(error.get('code')) is str and type(error.get('message')) is str)
@@ -336,7 +353,7 @@ class SessionReducer:
             elif reason in ('end_turn','refusal') and not self._error_seen and self._combined_text().strip():self.outcome='succeeded'
             else:self._fail('UNCONFIRMED_TERMINAL')
             if not self.fault:
-                self._emit({'type':'native_status','state':state,'stop_reason':reason})
+                self._emit({'type':'native_status','state':state,'stop_reason':ERROR_UPDATE if reason=='error' else reason})
         # Tool/reasoning/usage/config events are never converted to remote tool calls
         # or invented usage. They remain outside this minimal text observation.
 

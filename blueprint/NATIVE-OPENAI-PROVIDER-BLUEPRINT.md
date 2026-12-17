@@ -58,6 +58,8 @@ Provider 继续只监听 IPv4 loopback；现有反向代理负责 TLS，容器�
 - 非流成功返回现有经过 native_completion/model_evidence 验证的 Chat Completion，输出为空/未确认/模型不符不成功。原生已执行工具不会变成远端 tool_calls。
 - HTTP 错误沿用 OpenAI 风格 `{error:{message,type,code,param?}}`。新入口等待到期/已受理的观察失败返回明确错误，不取消、不重新执行；客户端断线同样只停观察。
 - 普通 Provider 单次观察等待默认 2700 秒（45 分钟）、最大 7200 秒（2 小时）；新生成的 WorkBuddy target 执行超时默认 2400 秒（40 分钟）、最大 3600 秒。旧 native ingress 的默认值和上限不变。客户端及代理需覆盖观察预算；流式连接在无文本更新时每 15 秒发保活注释。观察预算不是原生执行超时；到期只停止 HTTP 观察，不取消原任务，活性由 Bridge/Node 管理。
+- 原版 DSH 以解析后的流事件计时。WorkBuddy 兼容入口在无正文的前 5 秒后发送首条明确标记的 Native 等待状态，之后每次连续等待 20 秒重复发送。首帧写出可与原 HTTP 调用关联。等待状态独立于正文、工具调用、用量和任务账本。客户端回带时只识别并移除这一固定状态。
+- HTTP 调用 ID 用于关联 Facade 的拒忙位置和流写出结果。账本仍以原任务和执行身份为准。带原工具调用 ID 的结果可以回读同一次续接，换用读取客户端时仍识别历史中的固定等待状态。
 
 这是受限 Chat Completions provider，普通客户端必须按上述能力调用。不会声称任意聊天 UI 或原生 Sub2API 的所有探测/默认测试 payload 都已支持。
 

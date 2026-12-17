@@ -31,9 +31,9 @@ namespace NativeDesktop
     internal sealed class VerifiedUsageTotals
     {
         public readonly long Input, Output, CacheRead, CacheWrite;
-        public readonly decimal Points;
+        public readonly decimal? Points;
 
-        public VerifiedUsageTotals(long input, long output, long read, long write, decimal points)
+        public VerifiedUsageTotals(long input, long output, long read, long write, decimal? points)
         {
             Input = input;
             Output = output;
@@ -49,6 +49,8 @@ namespace NativeDesktop
         private const int Ok = 0, ReadOnly = 1, Row = 100, Done = 101;
 
         private static readonly string[] Buckets = { "input_uncached", "output", "cache_read", "cache_write" };
+        private static readonly string[] ReceiptCounters = { "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens" };
+        private const long MaxReceiptTokens = 9007199254740991L;
 
         // Read the selected/reported model and original grant, never prompt or result text.
         private const string Query = @"
@@ -56,7 +58,12 @@ SELECT task_id, json_extract(record, '$.grant.start_grant_id'),
        nullif(json_extract(record, '$.result.model_evidence.reported'), ''),
        json_extract(record, '$.result.model_evidence.selected'),
        nullif(json_extract(record, '$.task.request.binding.model_alias'), ''),
-       json_extract(record, '$.outcome')
+       json_extract(record, '$.outcome'),
+       json_type(record, '$.result.usage.requests'),
+       CASE WHEN json_type(record, '$.acknowledged') = 'true'
+              AND json_type(record, '$.result.native_completion.confirmed') = 'true'
+              AND json_extract(record, '$.result.liveness') = 'stopped_confirmed'
+            THEN json_extract(record, '$.result.usage') END
 FROM records WHERE json_extract(record, '$.launch_intent') = 1
 AND (?1 = 0 OR (json_extract(record, '$.task.created') >= ?1 AND json_extract(record, '$.task.created') < ?2))";
 
@@ -86,19 +93,73 @@ FROM task_metering AS m JOIN evidence AS e USING(grant_id)";
                 string id = Text(query, 0), grant = Text(query, 1), model = Text(query, 2);
                 string selected = Text(query, 3), alias = model == null ? Text(query, 4) : null;
                 string outcome = Text(query, 5);
-                decimal[] rates;
-                string evidence;
-                VerifiedUsageTotals estimate = null;
-                if (model != null && model == selected && !String.IsNullOrEmpty(grant)
-                    && prices.TryGetValue(model, out rates) && samples.TryGetValue(Tuple.Create(id, grant), out evidence))
-                    estimate = Estimate(evidence, model, rates);
-                rows.Add(new NodeUsageRow(model, alias, 1, outcome == "succeeded" ? 1 : 0, estimate));
+                VerifiedUsageTotals usage = null;
+                if (model != null && model == selected && !String.IsNullOrEmpty(grant))
+                {
+                    decimal[] rates;
+                    prices.TryGetValue(model, out rates);
+                    string evidence;
+                    if (Text(query, 6) != null)
+                        usage = ReadMeasuredUsage(Text(query, 7), model, rates);
+                    else if (rates != null && samples.TryGetValue(Tuple.Create(id, grant), out evidence))
+                        usage = Estimate(evidence, model, rates);
+                }
+                rows.Add(new NodeUsageRow(model, alias, 1, outcome == "succeeded" ? 1 : 0, usage));
             }, first, last);
             return rows.GroupBy(row => new { row.Model, row.Alias, HasEstimate = row.Usage != null })
                 .Select(group => new NodeUsageRow(group.Key.Model, group.Key.Alias, group.Sum(row => row.Tasks),
                     group.Sum(row => row.Succeeded), group.Key.HasEstimate ? Sum(group.Select(row => row.Usage)) : null))
                 .OrderByDescending(row => row.Tasks).ThenBy(row => row.Model, StringComparer.Ordinal)
                 .ThenBy(row => row.Alias, StringComparer.Ordinal).ToArray();
+        }
+
+        private static VerifiedUsageTotals ReadMeasuredUsage(string receipt, string model, decimal[] rates)
+        {
+            if (receipt == null) return null;
+            try
+            {
+                var usage = Json.Object(new JavaScriptSerializer().DeserializeObject(receipt));
+                var requests = Json.Rows(usage, "requests");
+                if (Json.Text(usage, "state") != "measured" || requests.Length == 0 || requests.Length > 512)
+                    return null;
+                var expected = ReceiptTokens(usage);
+                if (expected[0] + expected[1] == 0) return null;
+                var actual = new long[ReceiptCounters.Length];
+                var ids = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var item in requests)
+                {
+                    var request = Json.Object(item);
+                    var id = Json.Text(request, "request_evidence_id");
+                    if (id == null || id.Length != 64 || id.Any(ch => !"0123456789abcdef".Contains(ch))
+                        || !ids.Add(id) || Json.Text(request, "response_model") != model)
+                        return null;
+                    var tokens = ReceiptTokens(request);
+                    for (int i = 0; i < actual.Length; i++) actual[i] += tokens[i];
+                }
+                if (!actual.SequenceEqual(expected)) return null;
+                var input = expected[0] - expected[2] - expected[3];
+                decimal? points = rates == null ? (decimal?)null :
+                    PricePoints(new[] { input, expected[1], expected[2], expected[3] }, rates);
+                return new VerifiedUsageTotals(input, expected[1], expected[2], expected[3], points);
+            }
+            catch (InvalidDataException) { return null; }
+            catch (ArgumentException) { return null; }
+            catch (InvalidOperationException) { return null; }
+            catch (OverflowException) { return null; }
+        }
+
+        private static long[] ReceiptTokens(Dictionary<string, object> usage)
+        {
+            var tokens = ReceiptCounters.Select(key => TokenCount(usage, key)).ToArray();
+            if (tokens.Any(token => token > MaxReceiptTokens) || tokens[0] + tokens[1] > MaxReceiptTokens
+                || tokens[2] + tokens[3] > tokens[0])
+                throw new InvalidDataException("Invalid measured usage counters.");
+            return tokens;
+        }
+
+        private static decimal PricePoints(long[] tokens, decimal[] rates)
+        {
+            return tokens.Select((count, index) => count * rates[index]).Sum() / 1000000m * CnyPerUsd;
         }
 
         private static Dictionary<string, decimal[]> ReadPrices(string file)
@@ -166,8 +227,7 @@ FROM task_metering AS m JOIN evidence AS e USING(grant_id)";
                         return null;
                     var usage = Json.Object(Json.Get(request, "normalized_usage"));
                     var tokens = Buckets.Select(key => TokenCount(usage, key)).ToArray();
-                    var usd = tokens.Select((count, index) => count * rates[index]).Sum() / 1000000m;
-                    counts.Add(new VerifiedUsageTotals(tokens[0], tokens[1], tokens[2], tokens[3], usd * CnyPerUsd));
+                    counts.Add(new VerifiedUsageTotals(tokens[0], tokens[1], tokens[2], tokens[3], PricePoints(tokens, rates)));
                 }
                 return counts.Count == 0 ? null : Sum(counts);
             }
@@ -179,8 +239,10 @@ FROM task_metering AS m JOIN evidence AS e USING(grant_id)";
 
         private static VerifiedUsageTotals Sum(IEnumerable<VerifiedUsageTotals> rows)
         {
-            return new VerifiedUsageTotals(rows.Sum(row => row.Input), rows.Sum(row => row.Output),
-                rows.Sum(row => row.CacheRead), rows.Sum(row => row.CacheWrite), rows.Sum(row => row.Points));
+            var totals = rows.ToArray();
+            return new VerifiedUsageTotals(totals.Sum(row => row.Input), totals.Sum(row => row.Output),
+                totals.Sum(row => row.CacheRead), totals.Sum(row => row.CacheWrite),
+                totals.Any(row => !row.Points.HasValue) ? null : totals.Sum(row => row.Points));
         }
 
         private static void ReadRows(string file, string sql, Action<IntPtr> consume, params long[] arguments)

@@ -8,6 +8,8 @@ import time
 from native_harness_api.errors import ChannelError
 from native_harness_api.http_server import bearer
 from public_harness_auth_status import RETAINED, bound_target, hold_retained, read_account, read_resident_account
+from public_harness_login import RETAINED as LOGIN_RETAINED, _hold_retained as hold_login_retained
+from workbuddy_account_actions import WorkBuddyAccountActions
 
 
 VERIFIED = frozenset(('signed_in', 'signed_out', 'different_account'))
@@ -35,14 +37,28 @@ class WorkBuddyAuthConsole:
         self.observation = None
         self.last_verified = None
         self.cleanup_uncertain = False
+        self.accounts = WorkBuddyAccountActions(self, config_path)
         if self.target:
             controller.node = _ObservedNode(controller.node, self)
 
     def handle(self, method, path, headers, payload):
-        if method == 'GET' and path in ('/api/workbuddy-auth', '/api/workbuddy-auth/refresh'):
+        if (method == 'GET' and path in ('/api/workbuddy-auth', '/api/workbuddy-auth/refresh')
+                or method == 'POST' and path == '/api/workbuddy-auth/actions'):
             if not hmac.compare_digest(bearer(headers), self.controller.ui_token):
                 raise ChannelError('UNAUTHORIZED', 401)
+            if method == 'POST':
+                with self.lock:
+                    return 200, self.accounts.action(payload), {}
             return 200, self.snapshot(force=path.endswith('/refresh')), {}
+        if (method == 'POST' and path.endswith('/control') and type(payload) is dict
+                and payload.get('action') == 'online'):
+            if not hmac.compare_digest(bearer(headers), self.controller.ui_token):
+                raise ChannelError('UNAUTHORIZED', 401)
+            with self.lock:
+                if (self.accounts.thread or self.accounts.selected != 'bound'
+                        or self.cleanup_uncertain):
+                    raise ChannelError('WORKBUDDY_ACCOUNT_NOT_READY_FOR_NODE', 409)
+                return self.application.handle(method, path, headers, payload)
         return self.application.handle(method, path, headers, payload)
 
     def _connection(self):
@@ -65,6 +81,10 @@ class WorkBuddyAuthConsole:
     def _profile_idle(self):
         return self.controller.state == 'ready' if self.runner_attached else (
             self.controller.state not in ('starting', 'ready', 'working', 'recovering'))
+
+    @staticmethod
+    def retained_probe():
+        return bool(RETAINED)
 
     @contextmanager
     def _profile_access(self, cancellation):
@@ -90,6 +110,7 @@ class WorkBuddyAuthConsole:
                 self.next_read = 0
             if (source is not None and (wire is not None or self._profile_idle())
                     and self.worker is None and not self.stopping.is_set()
+                    and not self.accounts.thread
                     and not self.cleanup_uncertain and (force or time.monotonic() >= self.next_read)):
                 self.worker_cancel = Event()
                 self.worker_profile = wire is None
@@ -102,7 +123,7 @@ class WorkBuddyAuthConsole:
                 value = {'status': 'checking' if self.worker is not None else 'unavailable'}
             if self.last_verified is not None:
                 value['last_verified_at'] = self.last_verified
-            return value
+            return {**value, **self.accounts.view()}
 
     def _observe(self, source, wire, cancellation):
         interval = 12 if wire is not None else 60
@@ -144,10 +165,17 @@ class WorkBuddyAuthConsole:
         self.stopping.set()
         with self.lock:
             worker = self.worker
+            account_worker = self.accounts.thread
+            if self.accounts.interaction:
+                self.accounts.interaction.cancel_requested = True
             if self.worker_cancel is not None:
                 self.worker_cancel.set()
         if worker is not None:
             worker.join()
+        if account_worker is not None:
+            account_worker.join()
+        if LOGIN_RETAINED:
+            hold_login_retained()
         if RETAINED:
             hold_retained()
 

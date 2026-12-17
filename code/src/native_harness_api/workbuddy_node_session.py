@@ -24,6 +24,8 @@ class WorkBuddyNodeSession(PublicSfeSession):
         'Product lifecycle is unavailable': 'product_lifecycle_unavailable',
         'Product projection is unavailable': 'product_projection_unavailable',
         'Managed Product is not ready for this connection profile': 'managed_product_not_ready',
+        'Managed Product authentication refresh failed': 'managed_product_auth_refresh_failed',
+        'Managed Product startup failed': 'managed_product_not_ready',
         'Product provisioning is required for the current Account binding': 'product_provision_required',
         'External Product provisioning is unavailable': 'external_product_provision_unavailable',
         'Product provisioning is already in progress': 'product_provision_in_progress',
@@ -89,6 +91,11 @@ class WorkBuddyNodeSession(PublicSfeSession):
     def _end_bootstrap_timing(self, *, raised=False):
         end_stage(self._bootstrap_timing, raised=raised)
         self._bootstrap_timing = None
+
+    def new_session(self, cwd):
+        if self._agent_metering and self.mcp_handoff is not None:
+            return self._command('new_session', cwd, self.mcp_handoff.servers(agentserver=True))
+        return super().new_session(cwd)
 
     def receive(self, frame):
         reply = super().receive(frame)
@@ -181,6 +188,7 @@ class WorkBuddyNodeSession(PublicSfeSession):
     def evidence(self):
         result = {**super().evidence(), 'last_setup_step': self._last_setup_step,
                   'account_read_confirmed': self._account,
+                  'session_id_observed': self.coordinator.session_id is not None,
                   'session_new_intent_issued': self._session_new_intent_issued}
         reducer = self.coordinator.reducer
         if (reducer is not None and reducer.insert_acknowledged and result['model_confirmed']

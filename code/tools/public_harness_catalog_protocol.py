@@ -47,13 +47,13 @@ def _meta(value):
     return '_meta' not in value or value['_meta'] is None or type(value['_meta']) is dict
 
 
-def _product(value):
+def _product(value, *, version='5.9.3'):
     required = ('state', 'mode', 'generation', 'revision', 'productName', 'applicationName', 'productVersion',
                 'networkEnvironment', 'deploymentType', 'defaultFolderName', 'freshness', 'links', 'productFeatures', 'featureToggles')
     if not _keys(value, required, ('_meta',)) or not _meta(value):
         return False
     if not (value['state'] == 'ready' and value['mode'] == 'managed' and value['productName'] == 'WorkBuddy'
-            and value['applicationName'] == 'WorkBuddy' and value['productVersion'] == '5.9.3'):
+            and value['applicationName'] == 'WorkBuddy' and value['productVersion'] == version):
         return False
     if type(value['generation']) not in (int, float) or not math.isfinite(value['generation']):
         return False

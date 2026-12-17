@@ -176,6 +176,44 @@ class WorkBuddyNodeSessionTests(unittest.TestCase):
         self.assertIsNone(WorkBuddyNodeSession._rpc_error_detail(
             WorkBuddyNodeSession.__new__(WorkBuddyNodeSession), -32603, 'Server not initialized'))
 
+    def test_session_creation_failure_keeps_sdk_category_before_prompt(self):
+        peer, product_req = self.start(expected_account_digest=account_identity_digest(identity()['account']))
+        account_req, = unpack(response(peer, product_req, self.workbuddy_product()))
+        auth_req, = unpack(response(peer, account_req, identity()))
+        response(peer, auth_req, {'authenticated': True})
+        session_req, = unpack(peer.new_session('/synthetic'))
+        self.assertEqual(unpack(peer.receive(wire({'jsonrpc': '2.0', 'id': session_req['id'], 'error': {
+            'code': -32603, 'message': 'WorkBuddy Client request failed',
+            'data': {'native-harness/error-source': 'sdk_exception',
+                     'native-harness/system-code': 'EACCES', 'private': 'PRIVATE'},
+        }}))), [])
+        evidence = peer.evidence()
+        self.assertEqual(evidence['first_failed_frame'], {
+            'kind': 'rpc_error', 'method': 'session/new', 'rpc_error_code': -32603,
+            'rpc_error_source': 'sdk_exception', 'rpc_system_code': 'EACCES',
+        })
+        self.assertTrue(evidence['session_new_intent_issued'])
+        self.assertFalse(evidence['prompt_intent_issued'])
+        self.assertFalse(evidence['session_id_observed'])
+        self.assertFalse(evidence['session_close_acknowledged'])
+        self.assertNotIn('PRIVATE', str(evidence))
+
+    def test_product_auth_rejection_stops_before_session_new(self):
+        peer, product_req = self.start(expected_account_digest=account_identity_digest(identity()['account']))
+        account_req, = unpack(response(peer, product_req, self.workbuddy_product()))
+        auth_req, = unpack(response(peer, account_req, identity()))
+        frame = {'jsonrpc': '2.0', 'id': auth_req['id'], 'error': {
+            'code': -32002, 'message': 'Managed Product authentication refresh failed'}}
+        self.assertEqual(unpack(peer.receive(wire(frame))), [])
+        self.assertFalse(peer.ready)
+        evidence = peer.evidence()
+        self.assertEqual(evidence['first_failed_frame'], {
+            'kind': 'rpc_error', 'method': 'auth/status', 'rpc_error_code': -32002,
+            'rpc_error_detail': 'managed_product_auth_refresh_failed',
+        })
+        self.assertFalse(evidence['session_new_intent_issued'])
+        self.assertFalse(evidence['prompt_intent_issued'])
+
     def test_anonymous_product_and_changed_account_cannot_admit_session(self):
         expected = account_identity_digest(identity()['account'])
         for invalid in ('anonymous', 'different_account', 'auth_status_false', 'auth_status_invalid'):

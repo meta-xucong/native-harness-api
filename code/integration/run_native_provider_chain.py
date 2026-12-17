@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from unittest.mock import patch
 
 UPSTREAM_SHA = '6b4b37db43443b5e88e424fe3c69602cc3810dfb'
 DSH_SHA = 'da0d9842537f4ce472691d53ad9467eaa5a0b0a8'
@@ -35,6 +37,9 @@ def main():
     parser.add_argument('--sdk-tool-receipts', type=Path, help='Replay the two verified tool receipts from the SDK loopback fixture')
     parser.add_argument('--agentserver-sdk', type=Path, help='Run the two tool legs through the official SDK and a loopback model')
     parser.add_argument('--agentserver-product', type=Path)
+    parser.add_argument('--serial-tool-fixture', action='store_true')
+    parser.add_argument('--large-dsh-round', choices=('baseline', 'fixed'),
+                        help='Replay the large silent tool proposal against the selected source revision')
     args = parser.parse_args()
     require_clean(args.upstream, UPSTREAM_SHA)
     if (args.dsh is None) != (args.node is None):
@@ -48,6 +53,10 @@ def main():
         parser.error('--sdk-tool-receipts requires --client-tools')
     if args.agentserver_sdk and (not args.client_tools or not args.agentserver_product or args.sdk_tool_receipts):
         parser.error('--agentserver-sdk requires --client-tools and --agentserver-product without replay')
+    if args.serial_tool_fixture and not args.agentserver_sdk:
+        parser.error('--serial-tool-fixture requires --agentserver-sdk')
+    if args.large_dsh_round and (not args.client_tools or args.agentserver_sdk or args.sdk_tool_receipts):
+        parser.error('--large-dsh-round requires the local synthetic --client-tools fixture')
 
     if args.client_tools:
         sdk = [path for path in (args.dsh / 'node_modules/.pnpm').glob(
@@ -65,7 +74,7 @@ def main():
     from native_harness_api.ledger_http import LedgerHTTP
     from native_harness_api.ledger_store import NativeLedger
     from native_harness_api.node import Journal, NodePolicy, Runner
-    from native_harness_api.openai_provider import OpenAIProvider
+    from native_harness_api import openai_provider
     from native_harness_api.runtime import node_tick
     from test_native_ledger_http import http_server
 
@@ -89,8 +98,15 @@ def main():
         bridge_url = stack.enter_context(http_server(app))
         bridge = BridgeClient(bridge_url, 'fixture-bridge-source-token', 'fixture-ledger')
         service = Service('fixture-source', bridge, {b.model_alias: b for b in bindings}, True, owner)
-        provider = OpenAIProvider({'fixture-native-provider-token': service}, mode=mode, wait_seconds=20, poll_seconds=.02,
-                                  workbuddy_chat=workbuddy, workbuddy_client_tools=args.client_tools)
+        provider = openai_provider.OpenAIProvider({'fixture-native-provider-token': service}, mode=mode,
+            wait_seconds=20, poll_seconds=.02, workbuddy_chat=workbuddy, workbuddy_client_tools=args.client_tools)
+        if args.large_dsh_round:
+            for timing in ('DSH_FIRST_PROGRESS_SECONDS', 'DSH_PROGRESS_SECONDS', 'STREAM_HEARTBEAT_SECONDS'):
+                if hasattr(openai_provider, timing):
+                    stack.enter_context(patch.object(openai_provider, timing, getattr(openai_provider, timing) / 20))
+        elif args.client_tools and not args.agentserver_sdk:
+            stack.enter_context(patch.object(openai_provider, 'DSH_FIRST_PROGRESS_SECONDS', .4))
+            stack.enter_context(patch('native_harness_api.openai_provider.DSH_PROGRESS_SECONDS', .4))
         provider_url = stack.enter_context(http_server(provider))
         calls = []
         sdk_observations = []
@@ -114,6 +130,12 @@ def main():
                     if args.sdk_tool_receipts:
                         env['NATIVE_FIXTURE_SDK_RECEIPTS'] = str(args.sdk_tool_receipts.resolve(strict=True))
                     prompt = messages[0]['content']
+                    last = json.loads(prompt.split('\n', 1)[1])[-1]
+                    if (not args.agentserver_sdk and last['role'] == 'user'
+                            and last['content'].split('\n', 1)[0] == 'Call fixture_tool with a=2, then use its result'):
+                        # The gateway fixture sends a new HTTP request after the
+                        # original stream opens. Keep the synthetic slot occupied.
+                        time.sleep(4)
                     with ExitStack() as case:
                         command, workspace = [sys.executable, '-u', str(CHILD.resolve())], root
                         live = args.agentserver_sdk and 'Request fixture_tool in the denial fixture' not in prompt
@@ -142,8 +164,8 @@ def main():
                                     row['model_request_id'] for row in seen if row['stage'] != 'title']
                             print(json.dumps({'sdk_calls': seen, 'sdk_usage': result['session'].get('usage'),
                                               'handoff_catalog': mcp_handoff.catalog_listed,
-                                              'handoff_outcome': mcp_handoff.proposal is not None,
-                                              'approved_call': mcp_handoff.approved_call is not None}), flush=True)
+                                              'handoff_outcome': bool(mcp_handoff.proposals),
+                                              'approved_call': bool(mcp_handoff.approved_calls)}), flush=True)
                     if result['fault']:
                         summary = result['session']
                         print(json.dumps({'fixture_fault': result['fault'], 'session': summary['failure_code'],
@@ -191,8 +213,16 @@ def main():
                 stack.callback(scenario.unlink)
                 env.update(NATIVE_DSH_NODE=str(args.node.resolve(strict=True)), NATIVE_DSH_CHECKOUT=str(args.dsh.resolve()))
                 env['NATIVE_DSH_CLIENT_TOOLS'] = str(int(args.client_tools))
+                if args.large_dsh_round:
+                    env['NATIVE_DSH_LARGE_ROUND'] = args.large_dsh_round
+                elif args.client_tools and not args.agentserver_sdk:
+                    env['NATIVE_DSH_OVERLAP_FIXTURE'] = '1'
                 if args.sdk_tool_receipts or args.agentserver_sdk:
                     env['NATIVE_SDK_RECEIPT_BILLING'] = '1'
+                if args.agentserver_sdk:
+                    env['NATIVE_SDK_EAGER_TOOL_FIXTURE'] = '1'
+                if args.serial_tool_fixture:
+                    env['NATIVE_DSH_SERIAL_TOOL_FIXTURE'] = '1'
                 test_name = 'TestNativeWorkBuddyDSH'
             subprocess.run([args.go, 'test', '-tags', 'unit', '-overlay', str(overlay),
                             './internal/service', '-run', f'^{test_name}$', '-count=1', '-v'],
@@ -205,29 +235,37 @@ def main():
         if workbuddy:
             expected = [(fixture_deepseek, '100000'), ('fixture-glm', '4')]
             if args.client_tools:
-                expected += [(fixture_deepseek, '100000')] * 3
+                expected += [(fixture_deepseek, '100000')] * (1 if args.large_dsh_round == 'baseline' else 3)
             assert [(call[0], call[1]) for call in calls] == expected, calls
             assert calls[0][2] == 'First isolated user prompt'
             history = json.loads(calls[1][2].split('\n', 1)[1])
             assert [m['role'] for m in history] == ['system', 'user', 'assistant', 'user']
             assert [m['content'] for m in history] == ['Fixture system instruction', 'First isolated user prompt',
                                                        'Fixture first response', 'Isolated follow-up']
+            if args.large_dsh_round == 'baseline':
+                with closing(sqlite3.connect((root/'ledger.sqlite').as_uri() + '?mode=ro', uri=True)) as db:
+                    assert db.execute("SELECT count(*) FROM harness_tasks WHERE outcome='succeeded' "
+                                      "AND json_extract(result, '$.client_tool_call') IS NOT NULL").fetchone() == (1,)
+                print('REPRODUCED: stock DSH stopped seeing an open stream before WorkBuddy committed its tool proposal')
+                return
             if args.client_tools:
                 result = json.loads(calls[3][2].split('\n', 1)[1])[-1]
-                assert result['role'] == 'tool' and result['content'] == '42'
+                assert result['role'] == 'tool' and result['content'] == ('43' if args.serial_tool_fixture else '42')
                 assert store.capabilities(store.scope)['queue']['active_tasks'] == 0
                 with closing(sqlite3.connect((root/'ledger.sqlite').as_uri() + '?mode=ro', uri=True)) as db:
                     receipts = [json.loads(row[0])['usage'] for row in db.execute(
                         'SELECT result FROM harness_tasks WHERE result IS NOT NULL AND json_extract(result, \'$.usage.state\') = \'measured\'')]
-                by_output = {usage['output_tokens']: usage for usage in receipts}
-                assert len(receipts) == 2 and set(by_output) == {2, 3}
+                assert len(receipts) == 2
                 keys = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens')
                 expected_receipts = ([(12, 3, 4, 2)] if args.sdk_tool_receipts
                                      else [(2, 1, 1, 1), (3, 1, 2, 1), (7, 1, 1, 0)])
                 if args.agentserver_sdk:
-                    expected_receipts = [(2, 1, 1, 1), (3, 1, 2, 0), (7, 1, 1, 1)]
-                for output, wanted in ((3, expected_receipts), (2, [(15, 2, 4, 1)])):
-                    usage = by_output[output]
+                    expected_receipts = [(3, 1, 2, 0), (7, 1, 1, 1)]
+                    if args.serial_tool_fixture:
+                        expected_receipts.insert(1, (4, 1, 2, 1))
+                for wanted in (expected_receipts, [(15, 2, 4, 1)]):
+                    total = tuple(map(sum, zip(*wanted)))
+                    usage, = (item for item in receipts if tuple(item[k] for k in keys) == total)
                     rows = usage['requests']
                     assert len({row['request_evidence_id'] for row in rows}) == len(wanted)
                     assert all(row['response_model'] == fixture_deepseek for row in rows)
@@ -236,6 +274,7 @@ def main():
                 if args.sdk_tool_receipts:
                     from native_harness_api.usage_evidence import _request_evidence_id
 
+                    by_output = {usage['output_tokens']: usage for usage in receipts}
                     original = json.loads(args.sdk_tool_receipts.read_text(encoding='utf-8'))
                     for sdk_receipt in original:
                         identity = ('synthetic-root', 'synthetic-run', 'synthetic-root', 'synthetic-run',
@@ -245,8 +284,11 @@ def main():
                         print(json.dumps({'sdk_model_request_id': sdk_receipt['model_request_id'],
                                           'native_receipt': row}), flush=True)
                 if args.agentserver_sdk:
+                    proposal_steps = ['title', 'proposal'] + (['second-proposal'] if args.serial_tool_fixture else []) + ['proposal-end']
                     assert [[row['stage'] for row in records] for records in sdk_observations] == [
-                        ['title', 'search', 'proposal', 'proposal-end'], ['title', 'continuation']]
+                        proposal_steps, ['title', 'continuation']]
+                    assert any(name.startswith('mcp__native_client_') and name.endswith('__fixture_tool')
+                               for name in sdk_observations[0][1]['functions'])
                     print(f'Isolated SDK run and journal retained at {root}')
                 print('PASS: stock DSH tool round, same-ID continuation, terminal refusal, and metering receipts in Native Ledger')
             else:

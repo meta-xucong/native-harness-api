@@ -221,8 +221,10 @@ namespace NativeDesktop
             long? tasks = nodeUsage == null ? (long?)null : nodeUsage.Sum(row => row.Tasks);
             nodeTasks.Text = Count(tasks);
             pendingTokens.Text = Count(nodeUsage == null ? (long?)null : nodeUsage.Where(row => row.Usage == null).Sum(row => row.Tasks));
-            var measured = nodeUsage == null ? null : nodeUsage.Where(row => row.Usage != null).ToArray();
-            estimatedPoints.Text = measured == null || measured.Length == 0 ? "—" : Points(measured.Sum(row => row.Usage.Points));
+            var measured = nodeUsage == null ? null : nodeUsage
+                .Where(row => !row.IsIsolated && row.Usage != null && row.Usage.Points.HasValue).ToArray();
+            estimatedPoints.Text = measured == null || measured.Length == 0
+                ? "—" : EstimatePoints(measured.Sum(row => row.Usage.Points.Value));
 
             bool hasModels = nodeUsage != null && nodeUsage.Length > 0;
             usageModels.Visible = hasModels;
@@ -380,6 +382,8 @@ namespace NativeDesktop
 
         private static string Points(decimal value) { return value.ToString("0.###############", CultureInfo.InvariantCulture); }
 
+        private static string EstimatePoints(decimal value) { return value.ToString("0.########", CultureInfo.InvariantCulture); }
+
         private static string[] UsageCells(NodeUsageRow row)
         {
             string model = row.Model == null
@@ -389,7 +393,8 @@ namespace NativeDesktop
             return measured == null
                 ? new[] { model, counts, "待核对", "—", "—", "—", "待核对" }
                 : new[] { model, counts, Count(measured.Input), Count(measured.Output),
-                    Count(measured.CacheRead), Count(measured.CacheWrite), Points(measured.Points) };
+                    Count(measured.CacheRead), Count(measured.CacheWrite),
+                    measured.Points.HasValue ? EstimatePoints(measured.Points.Value) : "待定价" };
         }
 
         private async Task RefreshNodeUsage(bool refreshBalance)

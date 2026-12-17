@@ -17,7 +17,7 @@ from .public_sfe_session import safe_failed_frame
 from .stage_timing import timed_stage
 from .workbuddy_chat import OUTPUT_LIMIT_FIELD
 from .workbuddy_mcp_handoff import MCPHandoff
-from .workbuddy_tool_contract import TOOLS_FIELD, TOOL_ERRORS, valid_call
+from .workbuddy_tool_contract import TOOLS_FIELD, TOOL_ERRORS, TOOL_PERMISSION_REASONS, result_proposals
 from .workbuddy_token_usage import METERED_MODELS, measured_usage
 
 PENDING = {'outcome': 'pending', 'liveness': 'unknown', 'code': 'EXECUTION_UNCERTAIN'}
@@ -37,6 +37,28 @@ def _owned_cleanup_confirmed(value):
     return (value.get('cleanup_confirmed') is True and value.get('natural_exit_zero') is True
             and type(cleanup) is dict and all(cleanup.get(key) is True for key in
                 ('host_exited', 'owned_job_empty', 'handles_closed', 'cleanup_complete', 'io_threads_stopped')))
+
+
+def _execution_diagnostic(value):
+    session = value.get('session') if type(value) is dict else None
+    if type(session) is not dict:
+        return None
+    diagnostic = safe_failed_frame(session.get('first_failed_frame'))
+    if diagnostic and diagnostic.get('kind') == 'rpc_error':
+        method = diagnostic.get('method')
+        product_gate = method == 'auth/status' and diagnostic.get('rpc_error_detail') in (
+            'managed_product_auth_refresh_failed', 'managed_product_not_ready')
+        opened = session.get('session_new_intent_issued')
+        if (method == 'session/new' or product_gate) and session.get('prompt_intent_issued') is False and type(opened) is bool:
+            diagnostic['pre_prompt_stop'] = {
+                'prompt_intent_issued': False,
+                'session_new_intent_issued': opened,
+                'owned_cleanup_confirmed': _owned_cleanup_confirmed(value),
+            }
+            for field in ('session_id_observed', 'session_close_acknowledged'):
+                if type(session.get(field)) is bool:
+                    diagnostic['pre_prompt_stop'][field] = session[field]
+    return diagnostic
 
 
 def project_workbuddy_node_result(value, model):
@@ -72,17 +94,22 @@ def project_result(value, model):
         return dict(PENDING)
     outcome = turn.get('outcome')
     reasons = {'succeeded': ('end_turn', 'refusal', 'max_tokens'),
-               'failed': ('_codebuddy.ai/error', 'max_tokens'), 'cancelled': ('cancelled',)}
+               'failed': ('error', '_codebuddy.ai/error', 'max_tokens'), 'cancelled': ('cancelled',)}
     if (type(outcome) is not str or outcome not in reasons or turn.get('terminal_reason') not in reasons[outcome]
             or value.get('outcome') != outcome or session.get('outcome') != outcome):
         return dict(PENDING)
     if not _owned_cleanup_confirmed(value):
         return dict(PENDING)
-    proposal, tool_error = value.get('client_tool_call'), value.get('client_tool_error')
-    if proposal is not None or tool_error is not None:
+    if turn['terminal_reason'] == 'error' and session.get('session_close_acknowledged') is not True:
+        return dict(PENDING)
+    try:
+        proposals = result_proposals(value)
+    except ValueError:
+        return dict(PENDING)
+    tool_error = value.get('client_tool_error')
+    if proposals or tool_error is not None:
         if (session.get('session_close_acknowledged') is not True or session.get('prompt_intent_issued') is not True
-                or (proposal is not None and (outcome != 'succeeded' or turn['terminal_reason'] != 'end_turn'
-                                              or not valid_call(proposal)))
+                or (proposals and (outcome != 'succeeded' or turn['terminal_reason'] != 'end_turn'))
                 or (tool_error is not None and tool_error not in TOOL_ERRORS)):
             return dict(PENDING)
     content = turn.get('text')
@@ -93,7 +120,7 @@ def project_result(value, model):
             return dict(PENDING)
     except UnicodeError:
         return dict(PENDING)
-    if outcome == 'succeeded' and not content.strip() and proposal is None and tool_error is None:
+    if outcome == 'succeeded' and not content.strip() and not proposals and tool_error is None:
         return dict(PENDING)
     result = {'outcome': outcome, 'liveness': 'stopped_confirmed',
               'output_blocks': [{'type': 'refusal' if turn['terminal_reason'] == 'refusal' else 'text', 'text': content}] if outcome == 'succeeded' else [],
@@ -105,8 +132,13 @@ def project_result(value, model):
         result['code'] = 'NATIVE_EMPTY_RESULT' if turn['terminal_reason'] == 'max_tokens' else 'NATIVE_FAILED'
     if tool_error is not None:
         result.update(outcome='failed', output_blocks=[], code=tool_error)
-    elif proposal is not None:
-        result.update(output_blocks=[], client_tool_call=proposal)
+        reason = (session.get('first_failed_frame') or {}).get('permission_reason')
+        if tool_error == 'CLIENT_TOOL_PERMISSION_DENIED' and reason in TOOL_PERMISSION_REASONS:
+            result['tool_error_reason'] = reason
+    elif proposals:
+        field = 'client_tool_call' if len(proposals) == 1 else 'client_tool_calls'
+        result.update(output_blocks=[])
+        result[field] = proposals[0] if len(proposals) == 1 else proposals
     return result
 
 
@@ -204,6 +236,8 @@ class DurableNativeAdapter:
                 evidence = invoke(model_id=model, messages=request['messages'], **options)
             else:
                 with MCPHandoff(request, tool_contract).serve() as handoff:
+                    if pump is not None:
+                        options['on_event'] = lambda event: handoff.publish_preview(event, pump.enqueue)
                     evidence = invoke(model_id=model, messages=request['messages'], mcp_handoff=handoff, **options)
                     proposal, conflict, listed = handoff.seal()
                 if type(evidence) is dict:
@@ -214,14 +248,12 @@ class DurableNativeAdapter:
                         if conflict:
                             evidence['client_tool_error'] = 'CLIENT_TOOL_HANDOFF_CONFLICT'
                         elif proposal is not None:
-                            evidence['client_tool_call'] = proposal
+                            evidence['client_tool_calls' if isinstance(proposal, list) else 'client_tool_call'] = proposal
                         elif handoff.required or not listed or not turn.get('text', '').strip():
                             evidence['client_tool_error'] = 'CLIENT_TOOL_HANDOFF_MISSING'
                     elif turn.get('terminal_reason') == 'max_tokens' and (proposal is not None or handoff.required):
                         evidence['client_tool_error'] = 'CLIENT_TOOL_HANDOFF_INCOMPLETE'
-            session = evidence.get('session') if type(evidence) is dict else None
-            if type(session) is dict:
-                diagnostic = safe_failed_frame(session.get('first_failed_frame'))
+            diagnostic = _execution_diagnostic(evidence)
             result = projector(evidence, model)
         except WorkBuddyAssetRejected as error:
             # The invocation stopped inside asset verification and released its

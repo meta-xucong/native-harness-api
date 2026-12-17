@@ -72,11 +72,17 @@ type fixtureStream struct {
     http.ResponseWriter
     wire bytes.Buffer
     result *OpenAIForwardResult
+    afterFirstWrite func()
 }
 
 func (w *fixtureStream) Write(frame []byte) (int, error) {
     n, err := w.ResponseWriter.Write(frame)
     w.wire.Write(frame[:n])
+    if n > 0 && w.afterFirstWrite != nil {
+        hook := w.afterFirstWrite
+        w.afterFirstWrite = nil
+        hook()
+    }
     return n, err
 }
 
@@ -122,6 +128,10 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
 
     var streams []*fixtureStream
     var streamsMu sync.Mutex
+    var rejected *httptest.ResponseRecorder
+    overlap := os.Getenv("NATIVE_DSH_OVERLAP_FIXTURE") == "1"
+    competing := &OpenAIGatewayService{cfg: nativeFixtureConfig(),
+        httpUpstream: &nativeProviderHTTP{t: t, origin: origin, workbuddy: true}}
     gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
         if req.Method != http.MethodPost || req.URL.Path != "/v1/chat/completions" {
             http.NotFound(w, req)
@@ -134,6 +144,16 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
         }
         stream := &fixtureStream{ResponseWriter: w}
         streamsMu.Lock()
+        if overlap && len(streams) == 2 {
+            stream.afterFirstWrite = func() {
+                const body = `{"model":"workbuddy-deepseek-v4.1-flash","messages":[{"role":"user","content":"competing request fixture"}]}`
+                recorder := httptest.NewRecorder()
+                c, _ := gin.CreateTestContext(recorder)
+                c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+                _, _ = competing.ForwardAsChatCompletions(c.Request.Context(), c, account, []byte(body), "", "")
+                rejected = recorder
+            }
+        }
         streams = append(streams, stream)
         streamsMu.Unlock()
         c, _ := gin.CreateTestContext(stream)
@@ -151,21 +171,51 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
     t.Log(string(output))
     require.NoError(t, err)
     gateway.Close()
+    if overlap {
+        require.NotNil(t, rejected)
+        require.Equal(t, http.StatusConflict, rejected.Code)
+        require.Contains(t, rejected.Body.String(), "PROVIDER_BUSY")
+        t.Log("overlapping request rejected with 409 while the original DSH tool stream continued")
+    }
     clientTools := os.Getenv("NATIVE_DSH_CLIENT_TOOLS") == "1"
+    serial := os.Getenv("NATIVE_DSH_SERIAL_TOOL_FIXTURE") == "1"
+    largeRound := os.Getenv("NATIVE_DSH_LARGE_ROUND")
+    if largeRound != "" {
+        require.GreaterOrEqual(t, len(upstream.seen[2]), openAISilentRefusalMinRequestBodyBytes)
+        t.Logf("large DSH request exercised the stock %d-byte response gate", openAISilentRefusalMinRequestBodyBytes)
+    }
+    if largeRound == "baseline" {
+        require.Len(t, upstream.seen, 3, "timed out before a tool continuation or retry")
+        require.Len(t, streams, 3)
+        return
+    }
+    final := 3
+    if serial { final++ }
     if clientTools {
-        require.Len(t, upstream.seen, 5)
-        require.Len(t, streams, 5)
+        require.Len(t, upstream.seen, final+2)
+        require.Len(t, streams, final+2)
         require.True(t, streams[2].done(), "first tool call SSE must end with [DONE]")
-        require.True(t, streams[3].done(), "same-ID continuation SSE must end with [DONE]")
-        require.False(t, streams[4].done(), "missing evidence must end with a refusal, not [DONE]")
-        for i, want := range [][4]int{{12, 3, 4, 2}, {15, 2, 4, 1}} {
-            require.NotNil(t, streams[i+2].result)
-            usage := streams[i+2].result.Usage
+        if overlap || largeRound == "fixed" {
+            require.GreaterOrEqual(t, strings.Count(streams[2].wire.String(), `"reasoning_content"`), 2)
+            require.Regexp(t, `^[0-9a-f]{32}$`, streams[2].result.RequestID)
+        }
+        require.True(t, streams[final].done(), "same-ID continuation SSE must end with [DONE]")
+        require.True(t, streams[final+1].done(), "tool error must end the transport without a truncation")
+        require.Contains(t, streams[final+1].wire.String(), "CLIENT_TOOL_PERMISSION_DENIED")
+        require.NotContains(t, streams[final+1].wire.String(), `"finish_reason":"stop"`)
+        metered := []*fixtureStream{streams[2], streams[final]}
+        if serial {
+            require.True(t, streams[3].done())
+            require.NotContains(t, streams[3].wire.String(), `"usage":{`)
+        }
+        for i, want := range nativeFixtureToolUsage() {
+            require.NotNil(t, metered[i].result)
+            usage := metered[i].result.Usage
             require.Equal(t, want, [4]int{usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens})
-            require.Equal(t, 1, strings.Count(streams[i+2].wire.String(), `"usage":`)-strings.Count(streams[i+2].wire.String(), `"usage":null`))
+            require.Equal(t, 1, strings.Count(metered[i].wire.String(), `"usage":`)-strings.Count(metered[i].wire.String(), `"usage":null`))
         }
         if os.Getenv("NATIVE_SDK_RECEIPT_BILLING") == "1" {
-            assertSDKReceiptCharges(t, account, streams[2:4])
+            assertSDKReceiptCharges(t, account, metered)
         }
     } else {
         require.Len(t, upstream.seen, 3)
@@ -175,7 +225,7 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
     require.Equal(t, "system", gjson.GetBytes(upstream.seen[1], "messages.0.role").String())
     require.Equal(t, "fixture_tool", gjson.GetBytes(upstream.seen[2], "tools.0.function.name").String())
     if clientTools {
-        continuation := upstream.seen[3]
+        continuation := upstream.seen[final]
         history := gjson.GetBytes(continuation, "messages").Array()
         require.Equal(t, "tool", history[len(history)-1].Get("role").String())
         toolID := history[len(history)-1].Get("tool_call_id").String()
@@ -230,6 +280,17 @@ func (r *nativeFixtureDebits) DeductBalance(_ context.Context, _ int64, amount f
     return nil
 }
 
+func nativeFixtureToolUsage() [][4]int {
+    proposal := [4]int{12, 3, 4, 2}
+    if os.Getenv("NATIVE_SDK_EAGER_TOOL_FIXTURE") == "1" {
+        proposal = [4]int{10, 2, 3, 1}
+    }
+    if os.Getenv("NATIVE_DSH_SERIAL_TOOL_FIXTURE") == "1" {
+        proposal = [4]int{14, 3, 5, 2}
+    }
+    return [][4]int{proposal, {15, 2, 4, 1}}
+}
+
 func assertSDKReceiptCharges(t *testing.T, account *Account, streams []*fixtureStream) {
     t.Helper()
     const model = "workbuddy-deepseek-v4.1-flash"
@@ -254,7 +315,8 @@ func assertSDKReceiptCharges(t *testing.T, account *Account, streams []*fixtureS
         userRepo: userRepo, billingCacheService: &BillingCacheService{}, deferredService: &DeferredService{}}
     user := &User{ID: 1000}
     key := &APIKey{ID: 1001, User: user, GroupID: &groupID, Group: &Group{ID: groupID, RateMultiplier: 1}}
-    for i, want := range [][4]int{{6, 3, 4, 2}, {10, 2, 4, 1}} {
+    for i, want := range nativeFixtureToolUsage() {
+        want[0] -= want[2] + want[3]
         result := streams[i].result
         require.NoError(t, billing.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
             Result: result, APIKey: key, User: user, Account: account,

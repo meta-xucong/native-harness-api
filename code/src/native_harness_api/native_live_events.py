@@ -1,9 +1,10 @@
 """Bounded, ordered native progress delivery, never terminal completion evidence.
 
 The reducer calls enqueue without network I/O. One worker publishes in order;
-only a durable Bridge acknowledgement accepts an event. No retries or inference
-restarts occur. Delivery failure makes the attempt uncertain even after native
-cleanup. Callers retain unfinished workers and never release that attempt slot.
+only a durable Bridge acknowledgement accepts an event. The publisher may recover
+a lost acknowledgement for the same event. Delivery failure makes the attempt
+uncertain even after native cleanup. Callers retain unfinished workers and never
+release that attempt slot or restart inference.
 """
 import json
 from collections import deque
@@ -25,7 +26,8 @@ def checked_event(event):
     if type(event) is not dict:
         raise ValueError('LIVE_EVENT_INVALID')
     if event.get('type') in ('text_snapshot', 'text_delta'):
-        if (set(event) != {'type', 'text'} or type(event['text']) is not str
+        if (not {'type', 'text'} <= set(event) <= {'type', 'text', 'client_visible'}
+                or ('client_visible' in event and event['client_visible'] is not True) or type(event['text']) is not str
                 or (event['type'] == 'text_delta' and not event['text'])
                 or len(event['text'].encode('utf8')) > MAX_TEXT_BYTES):
             raise ValueError('LIVE_EVENT_INVALID')
@@ -58,17 +60,18 @@ class _QueuedEvent:
     def materialize(self):
         if self.parts is None:
             return self.event, self.size
-        return checked_event({'type': self.event['type'], 'text': ''.join(self.parts)})
+        return checked_event({**self.event, 'text': ''.join(self.parts)})
 
 
 def _coalesce_text(previous, current):
-    before_type, after_type = previous.event['type'], current.event['type']
-    if after_type == 'text_snapshot':
+    if previous.event.get('client_visible') != current.event.get('client_visible'):
+        return None
+    if current.event['type'] == 'text_snapshot':
         return current
     text_bytes = previous.text_bytes + current.text_bytes
     if text_bytes > MAX_TEXT_BYTES:
         return None
-    previous.event = {'type': 'text_snapshot' if before_type == 'text_snapshot' else 'text_delta', 'text': ''}
+    previous.event['text'] = ''
     previous.parts.extend(current.parts)
     previous.text_bytes = text_bytes
     previous.queued_bytes += current.queued_bytes

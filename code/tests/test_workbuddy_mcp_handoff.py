@@ -57,6 +57,34 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.call(2.0)['isError'])
         self.assertIsNone(self.handoff.seal()[0])
 
+    def test_direct_advertisement_is_limited_to_a_small_single_tool_on_agentserver(self):
+        self.assertNotIn('_meta', self.handoff.servers()[0])
+        self.assertEqual(self.handoff.servers(agentserver=True)[0]['_meta'], {'defer_loading': False})
+        self.request[PARENT_FIELD] = {'id': 'call_native_task_' + '1' * 32,
+                                      'call': {'name': 'fixture', 'arguments': {'a': 2}}}
+        self.assertNotIn('_meta', self.handoff.servers(agentserver=True)[0])
+        for tools in ([dict(self.handoff.tools[0], description='b' * 8192)],
+                      [self.handoff.tools[0], dict(self.handoff.tools[0], name='another')]):
+            with self.subTest(count=len(tools)):
+                contract = {'required': False, 'tools': tools}
+                handoff = MCPHandoff({TOOLS_FIELD: contract}, contract)
+                self.assertNotIn('_meta', handoff.servers(agentserver=True)[0])
+
+    def test_only_text_before_the_first_mcp_reply_is_public(self):
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted):
+                self.setUp()
+                frames = []
+                self.handoff.publish_preview({'type': 'text_delta', 'text': 'Public'}, frames.append)
+                if accepted:
+                    self.request_mcp('tools/list')
+                    self.handoff.arm()
+                self.assertEqual(self.call(2)['isError'], not accepted)
+                self.handoff.publish_preview({'type': 'text_snapshot', 'text': 'Private'}, frames.append)
+                self.handoff.publish_preview({'type': 'native_status', 'state': 'idle'}, frames.append)
+                self.assertEqual(frames, [{'type': 'text_delta', 'text': 'Public', 'client_visible': True},
+                                          {'type': 'native_status', 'state': 'idle'}])
+
     def test_wrong_credential_cannot_capture_or_list(self):
         self.headers.replace_header('Authorization', 'Bearer wrong-token')
         with self.assertRaises(ChannelError) as error:
@@ -96,10 +124,32 @@ class HandoffTests(unittest.TestCase):
         event(protocol, update)
         reply, = unpack(protocol.receive(wire(permission)))
         self.assertEqual(reply['result']['outcome'], {'outcome': 'selected', 'optionId': 'allow_once'})
-        self.assertFalse(self.handoff.authorize_once(update['_meta']['codebuddy.ai/toolName'], {'a': 2}))
+        self.assertTrue(self.handoff.authorize_once(update['_meta']['codebuddy.ai/toolName'], {'a': 2}, 'call-1'))
+        self.assertFalse(self.handoff.authorize_once(update['_meta']['codebuddy.ai/toolName'], {'a': 3}, 'call-1'))
         self.assertTrue(self.call(3)['isError'])
         self.assertFalse(self.call(2)['isError'])
         self.assertTrue(self.handoff.seal()[1])
+
+    def test_distinct_deferred_calls_are_separately_approved_and_repeated_delivery_is_safe(self):
+        protocol, _ = self.turn()
+        for index in (1, 2):
+            update, permission = self.permission_fixture()
+            call_id = 'call-' + str(index)
+            update.update(toolCallId=call_id, rawInput={
+                'toolName': update['_meta']['codebuddy.ai/toolName'], 'params': {'a': index}})
+            update['_meta']['codebuddy.ai/toolName'] = 'DeferExecuteTool'
+            permission['id'] += index
+            permission['params']['subject']['toolCall'].update(toolCallId=call_id, rawInput={'a': index})
+            event(protocol, update)
+            reply, = unpack(protocol.receive(wire(permission)))
+            self.assertEqual(reply['result']['outcome'], {'outcome': 'selected', 'optionId': 'allow_once'})
+            first = self.call(index)
+            self.assertFalse(first['isError'])
+            self.assertEqual(first, self.call(index))
+        proposals, conflict, listed = self.handoff.seal()
+        self.assertTrue(listed)
+        self.assertFalse(conflict)
+        self.assertEqual(proposals, [{'name': 'fixture', 'arguments': {'a': i}} for i in (1, 2)])
 
     def test_late_update_matches_while_permission_is_waiting(self):
         protocol, _ = self.turn()
@@ -118,6 +168,53 @@ class HandoffTests(unittest.TestCase):
         self.assertFalse(first['isError'])
         self.assertEqual(self.call(2), first)
         self.assertEqual(self.handoff.seal()[0], {'name': 'fixture', 'arguments': {'a': 2}})
+
+    def test_permission_metadata_and_deferred_shapes_bind_the_same_call(self):
+        for example in ('display', 'wrapper', 'sandbox', 'unknown_metadata', 'other_tool'):
+            with self.subTest(example=example):
+                self.setUp()
+                protocol, _ = self.turn()
+                update, permission = self.permission_fixture()
+                name = update['_meta']['codebuddy.ai/toolName']
+                tool = permission['params']['subject']['toolCall']
+                envelope = {'toolName': name, 'params': {'a': 2}}
+                tool['_meta'] = {'codebuddy.ai/toolName': name, 'codebuddy.ai/traceId': 'ab' * 16}
+                if example in ('wrapper', 'other_tool'):
+                    tool['rawInput'] = envelope
+                    tool['_meta']['codebuddy.ai/toolName'] = 'DeferExecuteTool'
+                    if example == 'other_tool':
+                        tool['rawInput']['toolName'] = 'mcp__other_server__fixture'
+                if example == 'sandbox':
+                    tool['_meta']['codebuddy.ai/sandboxIntercept'] = True
+                if example == 'unknown_metadata':
+                    tool['_meta']['unknown.permission.scope'] = 'always'
+                event(protocol, update)
+                reply, *rest = unpack(protocol.receive(wire(permission)))
+                if example in ('display', 'wrapper'):
+                    self.assertFalse(rest)
+                    self.assertEqual(reply['result']['outcome']['optionId'], 'allow_once')
+                    self.assertFalse(self.call(2)['isError'])
+                else:
+                    self.assertEqual(reply['result']['outcome']['outcome'], 'cancelled')
+                    self.assertTrue(self.call(2)['isError'])
+                    self.assertEqual(protocol.evidence()['first_failed_frame']['permission_detail'],
+                        {'sandbox': 'sandbox_subject', 'unknown_metadata': 'subject_metadata', 'other_tool': 'tool_name'}[example])
+
+    def test_partial_tool_replacement_waits_for_complete_input_without_reopening_conflicts(self):
+        for number in (2, 3):
+            with self.subTest(number=number):
+                self.setUp()
+                protocol, _ = self.turn()
+                update, permission = self.permission_fixture()
+                event(protocol, update)
+                partial = dict(update, rawInput={'a': 3}, _meta={REQUEST_ID: 'run'})
+                event(protocol, partial)
+                self.assertEqual(protocol.receive(wire(permission)), ())
+                self.assertTrue(self.call(2)['isError'])
+                reply, *rest = unpack(event(protocol, dict(update, rawInput={'a': number})))
+                self.assertEqual(bool(rest), number == 3)
+                self.assertEqual(reply['result']['outcome']['outcome'], 'selected' if number == 2 else 'cancelled')
+                self.assertEqual(self.call(2)['isError'], number == 3)
 
     def test_early_tool_and_permission_wait_for_the_prompt_receipt(self):
         protocol, prompt = self.turn(acknowledge=False)
@@ -189,7 +286,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(protocol.receive(wire({'jsonrpc': '2.0', 'method': '$/cancel_request',
                                                 'params': {'requestId': permission['id']}})), ())
         self.assertEqual(event(protocol, update), ())
-        self.assertIsNone(self.handoff.approved_call)
+        self.assertFalse(self.handoff.approved_calls)
         self.assertTrue(self.call(2)['isError'])
 
     def test_permission_requires_native_tool_identity_scope_and_temporary_option(self):
@@ -238,7 +335,7 @@ class HandoffTests(unittest.TestCase):
                 self.assertTrue(self.call(2)['isError'])
                 diagnostic = protocol.evidence()['first_failed_frame']
                 self.assertEqual(diagnostic['kind'], 'tool_permission_denied')
-                self.assertEqual(set(diagnostic), {'kind', 'method', 'permission_reason'})
+                self.assertEqual(set(diagnostic) - {'permission_detail'}, {'kind', 'method', 'permission_reason'})
                 if scenario in ('Bash', 'PowerShell'):
                     self.assertEqual(diagnostic['permission_reason'], 'outside_tool_scope')
                 if scenario == 'early':
@@ -254,7 +351,9 @@ class HandoffTests(unittest.TestCase):
                             'cleanup': dict.fromkeys(('host_exited', 'owned_job_empty', 'handles_closed',
                                                       'cleanup_complete', 'io_threads_stopped'), True),
                             'session': protocol.evidence(), 'client_tool_error': 'CLIENT_TOOL_PERMISSION_DENIED'}
-                self.assertEqual(project_result(evidence, 'model')['code'], 'CLIENT_TOOL_PERMISSION_DENIED')
+                result = project_result(evidence, 'model')
+                self.assertEqual(result['code'], 'CLIENT_TOOL_PERMISSION_DENIED')
+                self.assertEqual(result['tool_error_reason'], diagnostic['permission_reason'])
                 evidence['cleanup_confirmed'] = False
                 self.assertEqual(project_result(evidence, 'model'), PENDING)
 
@@ -268,6 +367,9 @@ class HandoffTests(unittest.TestCase):
                                 'turn': {'outcome': 'succeeded', 'terminal_reason': 'end_turn', 'text': '',
                                          'terminal_observed': True, 'insert_acknowledged': True}}}
         self.assertEqual(project_result(evidence, 'model')['client_tool_call'], evidence['client_tool_call'])
+        batch = dict(evidence)
+        batch['client_tool_calls'] = [batch.pop('client_tool_call'), {'name': 'fixture', 'arguments': {'a': 3}}]
+        self.assertEqual(project_result(batch, 'model')['client_tool_calls'], batch['client_tool_calls'])
         evidence['session']['session_close_acknowledged'] = False
         self.assertEqual(project_result(evidence, 'model'), PENDING)
         evidence['session']['session_close_acknowledged'] = True

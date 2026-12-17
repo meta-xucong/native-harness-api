@@ -14,8 +14,8 @@ from .contracts import MAX_RESULT_WIRE_BYTES, request_budget
 from .errors import ChannelError
 from .text_adapters import TEXT_ALIAS_PREFIXES
 from .workbuddy_chat import MAX_REQUESTED_OUTPUT, MAX_WORKBUDDY_REQUEST_BYTES
-from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, allow_client_tools, valid_call,
-                                    valid_parent, valid_tool_request)
+from .workbuddy_tool_contract import (MAX_TOOL_PROPOSALS, PARENT_FIELD, TOOLS_FIELD, TOOL_PERMISSION_REASONS,
+                                    allow_client_tools, result_proposals, valid_parent, valid_tool_request)
 from .workbuddy_token_usage import MAX_USAGE_REQUESTS, METERED_MODELS, measured_usage
 
 CONTRACT = 'harness.invoke.v1'
@@ -215,6 +215,9 @@ class HarnessResult(Strict):
                   'CLIENT_TOOL_HANDOFF_MISSING', 'CLIENT_TOOL_HANDOFF_CONFLICT', 'CLIENT_TOOL_HANDOFF_INCOMPLETE',
                   'CLIENT_TOOL_PERMISSION_DENIED'] | None = None
     client_tool_call: dict | None = Field(default=None, exclude_if=lambda call: call is None)
+    client_tool_calls: Annotated[list[dict], Field(max_length=MAX_TOOL_PROPOSALS)] | None = Field(
+        default=None, exclude_if=lambda calls: calls is None)
+    tool_error_reason: StrictStr | None = Field(default=None, exclude_if=lambda reason: reason is None)
 
     @model_validator(mode='after')
     def valid_terminal(self):
@@ -224,10 +227,14 @@ class HarnessResult(Strict):
                 or self.model_evidence.reported != self.model_evidence.selected
                 or not measured_usage(self.usage.model_dump(), model=self.model_evidence.selected)):
             raise ValueError('Invalid measured WorkBuddy usage')
-        if self.client_tool_call is not None and (not valid_call(self.client_tool_call) or self.output_blocks
+        proposals = result_proposals({'client_tool_call': self.client_tool_call, 'client_tool_calls': self.client_tool_calls})
+        if proposals and (self.output_blocks
                 or self.outcome != 'succeeded' or self.liveness != 'stopped_confirmed' or self.native_completion.stop_reason):
             raise ValueError('Invalid client tool proposal')
-        if self.outcome == 'succeeded' and ((not self.output_blocks and self.client_tool_call is None) or self.code is not None):
+        if self.tool_error_reason is not None and (self.code != 'CLIENT_TOOL_PERMISSION_DENIED'
+                or self.tool_error_reason not in TOOL_PERMISSION_REASONS):
+            raise ValueError('Invalid client tool error reason')
+        if self.outcome == 'succeeded' and ((not self.output_blocks and not proposals) or self.code is not None):
             raise ValueError('Success requires genuine output')
         if self.outcome != 'failed' and self.code is not None:
             raise ValueError('Error code on nonfailure')
@@ -452,12 +459,12 @@ class HarnessMixin(HarnessEventsMixin):
             heartbeat = con.execute('SELECT * FROM harness_heartbeats WHERE source=? AND workspace=? AND node=? AND executor=?',
                                    (source, workspace, config.node_id, config.executor_instance)).fetchone()
             self._harness_node(con, scope, config.node_id, config.executor_instance)
+            # A working Node may report itself busy while the only execution slot is occupied.
+            if self._active_task_count(con) > 0:
+                _fail('queue_capacity', 429)
             if (heartbeat is None or not 0 <= self.clock() - heartbeat['seen'] < 90
                     or heartbeat['state'] != 'available' or fingerprint not in json.loads(heartbeat['bindings'])):
                 _fail('node_unavailable', 503)
-            # A single Native execution slot also bounds admission.
-            if self._active_task_count(con) > 0:
-                _fail('queue_capacity', 429)
             count = con.execute('SELECT count(*) FROM harness_tasks').fetchone()[0]
             used = con.execute('SELECT COALESCE(SUM(length(CAST(result AS BLOB))),0) FROM harness_tasks').fetchone()[0]
             if count >= config.max_records or used + MAX_RESULT_WIRE_BYTES > config.max_result_storage_bytes:
@@ -564,7 +571,7 @@ class HarnessMixin(HarnessEventsMixin):
                 _fail('invalid_harness_result', 422)
             request = json.loads(task['payload'])['request']
             binding = request['binding']
-            if result.get('client_tool_call') is not None and not allow_client_tools(request['client_request'], result['client_tool_call']):
+            if not all(allow_client_tools(request['client_request'], call) for call in result_proposals(result)):
                 _fail('harness_client_tool_mismatch', 409)
             if isinstance(value.result, PrePromptAbortResult):
                 # Receipt recovery follows the frozen binding even after route removal.
