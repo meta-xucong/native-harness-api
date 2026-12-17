@@ -83,9 +83,11 @@ Native 通过 WorkBuddy 官方 ACP 的 `session/new.mcpServers` 挂接本机临�
 
 如果 WorkBuddy 发起 `session/request_permission`，Native 核对同一会话和官方轮次的完整 `tool_call_update` 通知。固定 beta.16 在该通知保留 `toolCallId`、`rawInput` 和工具全名，Native 也接受同样完整的 `tool_call`。调用 ID、临时 MCP 服务的完整工具名、已通过鉴权读取的目录和完整参数一致后，Native 才选择一次 `allow_once`。权限请求先到时最多等待 1 秒，等待期间 MCP 拒绝提案。已结束或证据冲突的工具调用无法再次授权。授权只允许 WorkBuddy 把提案送到本轮 Native 临时服务，DSH 仍负责实际执行。证据缺失、沙箱审批或只有永久选项时，Native 取消当前轮次。收到官方终态、关闭和进程清理证据后返回 `CLIENT_TOOL_PERMISSION_DENIED`，否则保留未知状态。 [WorkBuddy MCP 权限规则](https://www.workbuddy.cn/docs/cli/permissions#mcp-工具)
 
-固定 beta.16 也会在工具事件中使用 `DeferExecuteTool`，其 `rawInput` 为 `{toolName, params}`。同一调用 ID 的权限请求只包含内层参数。Native 只识别这个字段结构，并继续按该轮临时 MCP 服务的完整工具名和内层参数核对，外层调度工具本身不会取得权限。
+WorkBuddy 可在工具事件或权限请求中使用 `DeferExecuteTool`，其 `rawInput` 为 `{toolName, params}`。Native 解析两侧已明确标记的调度封装，按该轮临时 MCP 服务的完整工具名和内层参数核对。授权仅适用于内层工具。权限请求可带 `traceId` 和 `timestamp` 等已识别的显示元数据。沙箱相关元数据和未知权限字段仍拒绝。完整输入后的部分替换会暂停授权，直到收到新的完整证据。相同调用 ID 的两份完整输入冲突时拒绝授权。本机诊断保存具体拒绝分支，不保存原始参数。
 
 DSH 回传 `role: "tool"` 后，Native 以原模型、资源域、原调用 ID、函数名和参数核对已提交的工具提案。同轮独立授权的提案随原生终态入账，每轮最多八条。Provider 逐条交付，每条使用稳定 ID，单条和首条继续使用旧 ID 形状。前一条结果回传后，后续已入账的提案通过只读响应交付，无新任务和用量。最后一条结果回传时，整组结果及调用顺序经过核对后才开始模型续接。同一调用 ID 的相同完整续接复读同一个任务，改动内容返回冲突。重复 MCP 提案共享一个结果。Native 只交付提案，DSH 执行函数。首次请求仍遵循普通 Sub2API 的观察和幂等边界，跨独立请求或客户端自行重跑无法保证去重。
+
+DSH 紧随工具结果附加的标准时间提示作为续接上下文保留。首次执行使用已冻结的完整请求。同一调用 ID 的回放允许更新这一条时间提示，正文、工具结果或参数发生改变时仍返回冲突。普通用户消息开启新请求。
 
 支持 `auto`、`none`、`required` 和指定函数。已确认的工具失败沿用原代码，并在权限拒绝时附带约定原因。已发出 SSE 的请求先发送错误帧，再发送传输结束标记 `[DONE]`，避免网关把已知错误改写为断流，错误流没有成功结束原因或用量。复读已确认的工具失败返回 HTTP `422`。`strict: true`、非函数工具和非文本工具结果未纳入这一合同。工具定义和历史也受原请求大小上限约束。WorkBuddy 原有本机工具和审批沿用既有规则。
 

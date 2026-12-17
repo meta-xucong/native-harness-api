@@ -647,6 +647,59 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(self.call(final,key=None)[1],answer)
         self.assertEqual(self.bridge.submissions,2)
 
+    def test_dsh_time_context_keeps_tool_parent_and_original_execution_on_replay(self):
+        binding = Binding('workbuddy-binding', 1, 'workbuddy-test', 'fixture-model')
+        service = replace(self.service, bindings={binding.model_alias: binding})
+        self.provider = OpenAIProvider({TOKEN: service}, mode='harness_local_trial', wait_seconds=2,
+                                       workbuddy_chat=True, workbuddy_client_tools=True)
+        original_submit = self.bridge.submit
+
+        def submit(value):
+            task = original_submit(value)
+            task['remote_task_id'] = 'task_' + str(self.bridge.submissions) * 32
+            task['result']['model_evidence'] = {'selected': 'fixture-model', 'reported': 'fixture-model'}
+            if self.bridge.submissions == 1:
+                task['result'].update(output_blocks=[], client_tool_call={'name': 'lookup', 'arguments': {'n': 1}})
+            self.bridge.records[value['origin_key']] = copy.deepcopy(task)
+            return task
+
+        self.bridge.submit = submit
+        user = {'role': 'user', 'content': 'fixture'}
+        body = {'model': binding.model_alias, 'messages': [user],
+                'tools': [{'type': 'function', 'function': {'name': 'lookup'}}]}
+        first_wire = self.stream(dict(body, stream=True))
+        self.assertIn('[DONE]', first_wire)
+        proposal = self.call(body)[1]['choices'][0]['message']
+        call_id = proposal['tool_calls'][0]['id']
+        result = {'role': 'tool', 'tool_call_id': call_id, 'content': 'fixture result'}
+        context = {'role': 'user', 'content':
+                   'Time sampled while preparing turn 3, step 8: 2026-12-17T15:04:33+08:00[Asia/Shanghai]\n'
+                   'Browser time zone for this request: Asia/Shanghai. '
+                   'Interpret otherwise-unqualified dates and times in this zone.\n'
+                   'Elapsed since the preceding step context: 2m 1s.'}
+        body = dict(body, messages=[user, proposal, result, context])
+        dsh = self.headers(None, **{'User-Agent': 'deepseek-harness/0.2.2-rc.5'})
+        self.assertIn('[DONE]', self.stream(dict(body, stream=True), headers=dsh))
+        record = list(self.bridge.records.values())[-1]['request']['client_request']
+        self.assertEqual(record['workbuddy_tool_parent']['id'], call_id)
+        self.assertEqual(json.loads(record['messages'][0]['content'].split('\n', 1)[1])[-1], context)
+        refreshed = {**context, 'content': context['content'].replace('15:04:33', '15:05:01')}
+        replay = dict(body, messages=[user, proposal, result, refreshed], stream=True)
+        self.assertIn('[DONE]', self.stream(replay, headers=dsh))
+
+        # The same persisted operation can win between lookup and submission.
+        existing = list(self.bridge.records.values())[-1]
+        with patch.object(self.bridge, 'lookup', side_effect=[None, existing]), patch.object(
+                self.bridge, 'submit', side_effect=ChannelError('idempotency_conflict', 409, accepted=True)):
+            self.assertIn('[DONE]', self.stream(replay, headers=dsh))
+        changed = dict(replay, messages=[user, proposal, {**result, 'content': 'different tool result'}, refreshed])
+        self.error('IDEMPOTENCY_CONFLICT', lambda: self.call(changed, headers=dsh))
+        self.assertEqual(self.bridge.submissions, 2)
+        for caller, trailing in ((False, context), (True, {**context, 'content': context['content'] + '\nNew task'})):
+            normalized, _ = normalize_provider_request(dict(body, messages=[user, proposal, result, trailing]),
+                workbuddy_chat=True, workbuddy_client_tools=True, dsh_time_context=caller)
+            self.assertNotIn('workbuddy_tool_parent', normalized)
+
     def test_confirmed_tool_error_terminates_transport_and_replay_returns_specific_http_error(self):
         self.bridge.ready = False
         self.bridge.pages = [page(('task_terminal', {'outcome':'failed','liveness':'stopped_confirmed'}),terminal=1)]

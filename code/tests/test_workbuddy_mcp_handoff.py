@@ -169,6 +169,53 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.call(2), first)
         self.assertEqual(self.handoff.seal()[0], {'name': 'fixture', 'arguments': {'a': 2}})
 
+    def test_permission_metadata_and_deferred_shapes_bind_the_same_call(self):
+        for example in ('display', 'wrapper', 'sandbox', 'unknown_metadata', 'other_tool'):
+            with self.subTest(example=example):
+                self.setUp()
+                protocol, _ = self.turn()
+                update, permission = self.permission_fixture()
+                name = update['_meta']['codebuddy.ai/toolName']
+                tool = permission['params']['subject']['toolCall']
+                envelope = {'toolName': name, 'params': {'a': 2}}
+                tool['_meta'] = {'codebuddy.ai/toolName': name, 'codebuddy.ai/traceId': 'ab' * 16}
+                if example in ('wrapper', 'other_tool'):
+                    tool['rawInput'] = envelope
+                    tool['_meta']['codebuddy.ai/toolName'] = 'DeferExecuteTool'
+                    if example == 'other_tool':
+                        tool['rawInput']['toolName'] = 'mcp__other_server__fixture'
+                if example == 'sandbox':
+                    tool['_meta']['codebuddy.ai/sandboxIntercept'] = True
+                if example == 'unknown_metadata':
+                    tool['_meta']['unknown.permission.scope'] = 'always'
+                event(protocol, update)
+                reply, *rest = unpack(protocol.receive(wire(permission)))
+                if example in ('display', 'wrapper'):
+                    self.assertFalse(rest)
+                    self.assertEqual(reply['result']['outcome']['optionId'], 'allow_once')
+                    self.assertFalse(self.call(2)['isError'])
+                else:
+                    self.assertEqual(reply['result']['outcome']['outcome'], 'cancelled')
+                    self.assertTrue(self.call(2)['isError'])
+                    self.assertEqual(protocol.evidence()['first_failed_frame']['permission_detail'],
+                        {'sandbox': 'sandbox_subject', 'unknown_metadata': 'subject_metadata', 'other_tool': 'tool_name'}[example])
+
+    def test_partial_tool_replacement_waits_for_complete_input_without_reopening_conflicts(self):
+        for number in (2, 3):
+            with self.subTest(number=number):
+                self.setUp()
+                protocol, _ = self.turn()
+                update, permission = self.permission_fixture()
+                event(protocol, update)
+                partial = dict(update, rawInput={'a': 3}, _meta={REQUEST_ID: 'run'})
+                event(protocol, partial)
+                self.assertEqual(protocol.receive(wire(permission)), ())
+                self.assertTrue(self.call(2)['isError'])
+                reply, *rest = unpack(event(protocol, dict(update, rawInput={'a': number})))
+                self.assertEqual(bool(rest), number == 3)
+                self.assertEqual(reply['result']['outcome']['outcome'], 'selected' if number == 2 else 'cancelled')
+                self.assertEqual(self.call(2)['isError'], number == 3)
+
     def test_early_tool_and_permission_wait_for_the_prompt_receipt(self):
         protocol, prompt = self.turn(acknowledge=False)
         update, permission = self.permission_fixture()
@@ -288,7 +335,7 @@ class HandoffTests(unittest.TestCase):
                 self.assertTrue(self.call(2)['isError'])
                 diagnostic = protocol.evidence()['first_failed_frame']
                 self.assertEqual(diagnostic['kind'], 'tool_permission_denied')
-                self.assertEqual(set(diagnostic), {'kind', 'method', 'permission_reason'})
+                self.assertEqual(set(diagnostic) - {'permission_detail'}, {'kind', 'method', 'permission_reason'})
                 if scenario in ('Bash', 'PowerShell'):
                     self.assertEqual(diagnostic['permission_reason'], 'outside_tool_scope')
                 if scenario == 'early':

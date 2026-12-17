@@ -1,5 +1,8 @@
 """Chat Completions inputs with a documented WorkBuddy CLI representation."""
 
+import json
+import re
+
 from .errors import ChannelError
 from .workbuddy_tool_contract import MAX_ARGUMENT_BYTES, client_call_id, client_call_index, client_call_task, valid_call
 
@@ -15,6 +18,48 @@ MAX_WORKBUDDY_PROMPT_FRAME_BYTES = MAX_WORKBUDDY_REQUEST_BYTES + 4096
 CLI_OUTPUT_CEILING = 100_000
 CLI_OUTPUT_ENV = "CODEBUDDY_CODE_MAX_OUTPUT_TOKENS"
 DSH_WAIT_STATUS = "[Native Harness 状态] 正在等待 WorkBuddy 返回。"
+_ZONE = r"[A-Za-z0-9_+/-]{1,64}"
+_DSH_TIME = re.compile(
+    r"Time sampled while preparing turn [0-9]{1,9}, step [0-9]{1,9}: "
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?"
+    rf"(?:Z|[+-][0-9]{{2}}:[0-9]{{2}})\[{_ZONE}\]\n"
+    r"Browser time zone for this request: "
+    rf"(?:{_ZONE}\. Interpret otherwise-unqualified dates and times in this zone\.|"
+    rf"(?:unavailable|mixed \[\"{_ZONE}\"(?:,\"{_ZONE}\")*\])\. "
+    r"Ask the user to clarify otherwise-unqualified dates and times\.)\n"
+    r"Elapsed since the preceding step context: "
+    r"(?:unavailable|(?:[0-9]{1,9}d )?(?:[0-9]{1,9}h )?(?:[0-9]{1,9}m )?[0-9]{1,9}s)\."
+)
+
+
+def _dsh_time_tail(history):
+    if len(history) < 2 or history[-2]['role'] != 'tool' or history[-1]['role'] != 'user':
+        return False
+    text = history[-1].get('content')
+    if not isinstance(text, str) or len(text) > 2048:
+        return False
+    if text.startswith('<system-reminder>\n') and text.endswith('\n</system-reminder>'):
+        text = text[len('<system-reminder>\n'):-len('\n</system-reminder>')]
+    return _DSH_TIME.fullmatch(text) is not None
+
+
+def without_dsh_tool_time_context(request):
+    """Compare an already bound continuation without its refreshed DSH time note."""
+    if 'workbuddy_tool_parent' not in request or len(request['messages']) != 1:
+        return request
+    message = request['messages'][0]
+    instruction, separator, encoded = message['content'].partition('\n')
+    if not separator:
+        return request
+    try:
+        history = json.loads(encoded)
+    except ValueError:
+        return request
+    if (not isinstance(history, list) or not all(isinstance(item, dict) and 'role' in item for item in history)
+            or not _dsh_time_tail(history) or history[-2].get('tool_call_id') != request['workbuddy_tool_parent']['id']):
+        return request
+    from .contracts import canonical
+    return {**request, 'messages': [{**message, 'content': instruction + '\n' + canonical(history[:-1])}]}
 
 
 def effective_output_limit(limit):
@@ -57,7 +102,7 @@ def history_tool_call(item):
     return item['id'], call
 
 
-def text_history(messages, *, client_tools=False):
+def text_history(messages, *, client_tools=False, dsh_time_context=False):
     if not isinstance(messages, list) or not 1 <= len(messages) <= 256:
         raise ChannelError("INVALID_MESSAGES", 400, param="messages")
     history, pending, seen, answered = [], {}, set(), {}
@@ -103,7 +148,10 @@ def text_history(messages, *, client_tools=False):
         history.append({"role": role, "content": text_content(content)})
     if pending:
         raise ChannelError('INVALID_TOOL_HISTORY', 400, param='messages')
-    if history[-1]["role"] == 'tool':
+    trailing_note = dsh_time_context and _dsh_time_tail(history)
+    if trailing_note:
+        parent = answered[history[-2]['tool_call_id']]
+    if history[-1]["role"] == 'tool' or trailing_note:
         task, index = client_call_task(parent['id']), client_call_index(parent['id'])
         if task is None:
             raise ChannelError('UNKNOWN_CLIENT_TOOL_CALL', 400, param='messages')

@@ -17,7 +17,8 @@ from .errors import ChannelError
 from .event_contract import project_events
 from .facade import Facade
 from .http_server import EventStream, single_header
-from .workbuddy_chat import DSH_WAIT_STATUS, MAX_REQUESTED_OUTPUT, MAX_WORKBUDDY_HTTP_BYTES, OUTPUT_LIMIT_FIELD, text_history
+from .workbuddy_chat import (DSH_WAIT_STATUS, MAX_REQUESTED_OUTPUT, MAX_WORKBUDDY_HTTP_BYTES,
+                            OUTPUT_LIMIT_FIELD, text_history, without_dsh_tool_time_context)
 from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, TOOL_ERRORS, TOOL_REQUEST_FIELDS,
                                     client_call_index, client_call_task, normalize_tools, result_proposals, same_client_call)
 
@@ -27,7 +28,8 @@ DSH_FIRST_PROGRESS_SECONDS = 5
 DSH_PROGRESS_SECONDS = 20
 
 
-def normalize_provider_request(payload, *, workbuddy_chat=False, workbuddy_client_tools=False):
+def normalize_provider_request(payload, *, workbuddy_chat=False, workbuddy_client_tools=False,
+                               dsh_time_context=False):
     if not isinstance(payload, dict):
         raise ChannelError("INVALID_REQUEST", 400)
     value = dict(payload)
@@ -94,7 +96,8 @@ def normalize_provider_request(payload, *, workbuddy_chat=False, workbuddy_clien
                     value["messages"] = [dict(item, content=part["text"])]
 
     if compatible:
-        history, parent = text_history(value.get("messages"), client_tools=client_tools)
+        history, parent = text_history(value.get("messages"), client_tools=client_tools,
+                                       dsh_time_context=dsh_time_context)
         if parent:
             value[PARENT_FIELD] = parent
         if len(history) == 1 and not tool_request:
@@ -193,7 +196,8 @@ class OpenAIProvider:
         user_agents = headers.get_all("User-Agent", [])
         dsh_progress = self.workbuddy_chat and len(user_agents) == 1 and user_agents[0].startswith("deepseek-harness/")
         request, stream = normalize_provider_request(payload, workbuddy_chat=self.workbuddy_chat,
-                                                     workbuddy_client_tools=self.workbuddy_client_tools)
+                                                      workbuddy_client_tools=self.workbuddy_client_tools,
+                                                      dsh_time_context=dsh_progress)
         dsh_progress = dsh_progress and request["model"].startswith("workbuddy-")
         key = single_header(headers, "Idempotency-Key", required=False)
         if key is not None and (len(key) > 256 or any(ord(c) < 33 or ord(c) > 126 for c in key)):
@@ -226,17 +230,25 @@ class OpenAIProvider:
             try:
                 task = self._call_bridge(service.bridge.submit, envelope(identity, request, binding, service.bridge.ledger_instance))
             except ChannelError as error:
-                if error.accepted is False:
+                if parent and dsh_progress and error.code == "idempotency_conflict":
+                    task = self._call_bridge(service.bridge.lookup, identity.origin_key)
+                    if task is None:
+                        raise
+                    request_digest = self._tool_replay_digest(task, request, request_digest)
+                elif error.accepted is False:
                     # This conflict belongs to the request, not the upstream account.
                     # A 429 makes some OpenAI gateways cool down the whole provider.
                     if (error.code, error.status) == ("queue_capacity", 429):
                         raise _ProviderBusy("ledger_execution_slot") from None
                     raise
-                raise ChannelError("EXECUTION_UNCERTAIN", 409, accepted=True) from None
+                else:
+                    raise ChannelError("EXECUTION_UNCERTAIN", 409, accepted=True) from None
             checked_task(task, identity, request_digest, service.bridge.ledger_instance)
             if digest(task["request"]["binding"]) != frozen_binding:
                 raise ChannelError("BRIDGE_BINDING_MISMATCH", 409, accepted=True)
         else:
+            if parent and dsh_progress:
+                request_digest = self._tool_replay_digest(task, request, request_digest)
             checked_task(task, identity, request_digest, service.bridge.ledger_instance)
             frozen_binding = digest(task["request"]["binding"])
         deadline = time.monotonic() + self.wait_seconds
@@ -262,6 +274,14 @@ class OpenAIProvider:
                     continue
         except ChannelError as error:
             raise self._accepted_error(error) from None
+
+    @staticmethod
+    def _tool_replay_digest(task, request, request_digest):
+        frozen = task["request"]["client_request"]
+        if (task["request_digest"] != request_digest
+                and without_dsh_tool_time_context(frozen) == without_dsh_tool_time_context(request)):
+            return task["request_digest"]
+        return request_digest
 
     def _check_tool_parent(self, service, model, parent):
         task_id = client_call_task(parent['id'])
