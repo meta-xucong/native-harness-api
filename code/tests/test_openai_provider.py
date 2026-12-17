@@ -4,6 +4,7 @@ from dataclasses import replace
 from email.message import Message
 import http.client
 import json
+from types import SimpleNamespace
 import unittest
 import threading
 from unittest.mock import patch
@@ -12,7 +13,8 @@ from urllib.parse import urlsplit
 from native_harness_api.contracts import MAX_RESULT_BYTES, Binding
 from native_harness_api.errors import ChannelError
 from native_harness_api.facade import Service
-from native_harness_api.openai_provider import OpenAIProvider, normalize_provider_request
+from native_harness_api.openai_provider import (DSH_FIRST_PROGRESS_SECONDS, DSH_PROGRESS_SECONDS, OpenAIProvider,
+                                               normalize_provider_request)
 from native_harness_api.workbuddy_chat import DSH_WAIT_STATUS
 from tests.fakes.server import running
 from tests.test_contracts import request, task_result
@@ -387,7 +389,8 @@ class ProviderTests(unittest.TestCase):
                     **task_result()['result'], 'model_evidence': {'selected': 'fixture-model', 'reported': 'fixture-model'},
                 }
                 headers = self.headers(**{'User-Agent': user_agent})
-                with patch('native_harness_api.openai_provider.DSH_PROGRESS_SECONDS', .003):
+                with patch('native_harness_api.openai_provider.DSH_FIRST_PROGRESS_SECONDS', .003), \
+                        patch('native_harness_api.openai_provider.DSH_PROGRESS_SECONDS', .003):
                     _, body, _ = self.call(payload, headers=headers)
                     frames = iter(body.frames)
                     first = next(frames)
@@ -407,6 +410,35 @@ class ProviderTests(unittest.TestCase):
                 self.assertNotIn(b'reasoning_content', final)
                 self.assertEqual(final.count(b'data: [DONE]'), 1)
                 self.assertEqual(self.bridge.submissions, 1)
+
+    def test_first_dsh_progress_precedes_repeat_and_is_logged_once(self):
+        binding = Binding('workbuddy-binding', 1, 'workbuddy-test', 'fixture-model')
+        service = replace(self.service, bindings={binding.model_alias: binding})
+        self.provider = OpenAIProvider({TOKEN: service}, mode='harness_local_trial',
+                                       wait_seconds=90, poll_seconds=1, workbuddy_chat=True)
+        self.bridge.ready = False
+        elapsed = 0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=advance)
+        payload = dict(request(), model=binding.model_alias, stream=True)
+        headers = self.headers(**{'User-Agent': 'deepseek-harness/0.2.2-rc.5'})
+        with patch('native_harness_api.openai_provider.time', clock), \
+                patch('native_harness_api.openai_provider._observe_provider') as observe:
+            _, body, response = self.call(payload, headers=headers)
+            frames = body.frames
+            next(frames)  # Role frame alone does not count as progress.
+            marker = DSH_WAIT_STATUS.encode()
+            self.assertIn(marker, next(frames))
+            self.assertEqual(elapsed, DSH_FIRST_PROGRESS_SECONDS)
+            observe.assert_not_called()
+            self.assertIn(marker, next(frame for frame in frames if marker in frame))
+            self.assertEqual(elapsed, DSH_FIRST_PROGRESS_SECONDS + DSH_PROGRESS_SECONDS)
+            observe.assert_called_once_with('dsh_progress_written', response['X-Request-ID'], task_id='task-1')
+            frames.close()
 
     def test_only_own_dsh_progress_is_skipped_when_history_is_replayed(self):
         messages = [{'role': 'user', 'content': 'first'}, {'role': 'assistant', 'content': '42'},

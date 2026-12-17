@@ -97,7 +97,7 @@ DSH 回传 `role: "tool"` 后，Native 以原模型、资源域、原调用 ID�
 
 下游请求必须带`stream:true`才会获得SSE；请求`stream:false`仍返回JSON，Provider不会强制改变OpenAI响应形状。WorkBuddy 对尾部追加内容发 v2 `text_delta`，经 Bridge 增量事件页投影成标准`choices.delta`；发生更正时使用完整`text_snapshot`，仍执行前缀检查。事件到达后，Provider每250ms观察一次并输出；无新正文时最多每15秒发注释保活。它不是厂商原始token流。Native 每任务最多保存4096条、16 MiB事件，事件存储总量64 MiB；ACP读取最多65536帧/64 MiB，单帧262144字节；最终文本仍有262144 UTF-8字节上限。Native reducer避免每个小chunk反复拼接整段文本，事件泵会合并尚未发送的相邻增量。执行配置默认40分钟，上限60分钟；Provider默认观察45分钟，最大2小时。客户端断线或观察等待结束不会取消/重发任务，同一幂等键可只读恢复。上述都是明确的有限预算，不代表任意高频输出都保证持续30分钟。快照缩短/改写或最终不一致时返回`NATIVE_STREAM_REWRITE_REQUIRED`错误然后关闭，无finish_reason、usage或[DONE]。终态验证成功才输出stop与[DONE]。普通 SDK 可能隐藏注释心跳。工具审批仍在本机，不会自动放行。原生Sub2API可能追加截断错误，不应把EOF或临时文字当完整成功。
 
-原版 DSH 的空闲计时只认解析后的流事件。WorkBuddy 兼容入口识别到 `deepseek-harness/` 客户端时，每连续等候 60 秒在 `delta.reasoning_content` 发一条带 Native Harness 标记的等待状态。状态独立于正文、工具、账本事件和用量。若会话历史带回这些状态，入口只移除自己固定格式的等待状态，再照常核对会话历史和工具调用。换用普通 HTTP 客户端读取同一次续接时也适用。
+原版 DSH 的空闲计时只认解析后的流事件。WorkBuddy 兼容入口识别到 `deepseek-harness/` 客户端时，流打开后若连续 5 秒没有正文和终态，就在 `delta.reasoning_content` 发首条 Native Harness 等待状态。此后每连续等候 20 秒再次发送。这样大请求在中间层缓存角色帧和注释时也能较早收到首个可解析帧。状态独立于正文、工具、账本事件和用量。若会话历史带回这些状态，入口只移除自己固定格式的等待状态，再照常核对会话历史和工具调用。换用普通 HTTP 客户端读取同一次续接时也适用。
 
 当已流出的 `choices.delta.content` 在权威终态被归类为 refusal（最终 `content:null`、另有 `refusal`）时，append-only 流无法改回 refusal 字段；此情况明确以 `NATIVE_STREAM_REWRITE_REQUIRED` 且无 `[DONE]` 结束，同一幂等键改用 `stream:false` 读取权威拒答。尚未流出文本的拒答可正常输出 refusal 字段。
 
@@ -117,7 +117,7 @@ DSH 回传 `role: "tool"` 后，Native 以原模型、资源域、原调用 ID�
 
 已受理请求遇到同进程的源端读写锁竞争时，继续在原观察时限内按同一任务和事件游标读取；SSE 等待期间继续发注释心跳。实际账本错误或超时仍按观察错误处理。这条路径只读，不重新提交任务。
 
-Facade 为每次已鉴权的 Chat Completions HTTP 调用生成 `X-Request-ID`。该 ID 用于关联日志，与幂等键和任务 ID 独立。`native_provider_http` 的 `busy` 事件用 `facade_source_io` 标识 Facade 读写锁冲突，用 `ledger_execution_slot` 标识账本执行槽已满。`stream_closed` 记录同一次调用关联的任务、关闭原因和 `[DONE]` 是否写入 Facade 的响应连接。写入成功表示 Facade 已向下一跳写出，DSH 的最终收包要以客户端证据为准。
+Facade 为每次已鉴权的 Chat Completions HTTP 调用生成 `X-Request-ID`。该 ID 用于关联日志，与幂等键和任务 ID 独立。`native_provider_http` 的 `busy` 事件用 `facade_source_io` 标识 Facade 读写锁冲突，用 `ledger_execution_slot` 标识账本执行槽已满。`dsh_progress_written` 记录首条等待状态写出的时间。`stream_closed` 记录同一次调用关联的任务、关闭原因和 `[DONE]` 是否写入 Facade 的响应连接。写入成功表示 Facade 已向下一跳写出，DSH 的最终收包要以客户端证据为准。
 
 ## 许可与未验证项
 

@@ -26,6 +26,10 @@ it('uses the stock DSH transport through a stock Sub2API forwarder and Native Wo
   const deepseek = 'workbuddy-deepseek-v4.1-flash'
   const glm = 'workbuddy-glm-5.3-flash'
   const overlap = process.env.NATIVE_DSH_OVERLAP_FIXTURE === '1'
+  const largeRound = process.env.NATIVE_DSH_LARGE_ROUND
+  const observesStatus = overlap || !!largeRound
+  const toolPrompt = 'Call fixture_tool with a=2, then use its result'
+    + (largeRound ? '\n' + 'x'.repeat(70 * 1024) : '')
   await context.plugin(LlmRuntime)
   const profile = { api: 'openai-completions' as const, baseURL: origin + '/v1', models: [
     { id: deepseek }, { id: glm, compat: { maxTokensField: 'max_tokens' as const } },
@@ -38,14 +42,14 @@ it('uses the stock DSH transport through a stock Sub2API forwarder and Native Wo
   try {
     const plain = await assemble(context, { provider, model: deepseek, messages: [user('First isolated user prompt')] })
     expect(plain.finish.kind, JSON.stringify(plain.finish)).toBe('stop')
-    expect(plain.message.content.filter(block => !overlap || block.type !== 'reasoning'))
+    expect(plain.message.content.filter(block => !observesStatus || block.type !== 'reasoning'))
       .toEqual([{ type: 'text', text: 'Fixture first response' }])
 
     const history = [createSystemMessage('Fixture system instruction'), user('First isolated user prompt'),
       plain.message, user('Isolated follow-up')]
     const limited = await assemble(context, { provider, model: glm, messages: history, maxTokens: 4 })
     expect(limited.finish.kind).toBe('max-tokens')
-    expect(limited.message.content.filter(block => !overlap || block.type !== 'reasoning'))
+    expect(limited.message.content.filter(block => !observesStatus || block.type !== 'reasoning'))
       .toEqual([{ type: 'text', text: 'PONG' }])
 
     if (process.env.NATIVE_DSH_CLIENT_TOOLS !== '1') {
@@ -54,7 +58,17 @@ it('uses the stock DSH transport through a stock Sub2API forwarder and Native Wo
       expect(external.finish.kind).toBe('error')
       expect(JSON.stringify(external.finish)).toContain('CLIENT_TOOLS_UNSUPPORTED')
     } else {
-      if (overlap) profiles = resolveProfiles({ [provider]: { ...profile, streamIdleTimeoutMs: 3000 } })
+      if (observesStatus) profiles = resolveProfiles({ [provider]: { ...profile, streamIdleTimeoutMs: 3000 } })
+      if (largeRound === 'baseline') {
+        const quiet = await assemble(context, { provider, model: deepseek, messages: [user(toolPrompt)],
+          tools: [{ name: 'fixture_tool', description: 'Fixture', parameters: {
+            type: 'object', properties: { a: { type: 'number' } }, required: ['a'],
+          } }] })
+        expect(quiet.finish.kind, JSON.stringify(quiet.finish)).toBe('error')
+        expect(JSON.stringify(quiet.finish)).toMatch(/stream idle timeout after 3000ms/i)
+        expect(quiet.message.content).toEqual([])
+        return
+      }
       await context.plugin(SessionStore)
       await context.plugin(PersistedSessionDataService)
       await context.plugin(SessionProjections)
@@ -76,7 +90,7 @@ it('uses the stock DSH transport through a stock Sub2API forwarder and Native Wo
           if (event.agent === agent && event.status === 'idle') { stop(); resolve() }
         })
       })
-      agent.followup(user('Call fixture_tool with a=2, then use its result'))
+      agent.followup(user(toolPrompt))
       await idle
       const events = agent.session.snapshotEvents()
       const results = events.filter(event => event.type === 'tool/result')
@@ -94,11 +108,11 @@ it('uses the stock DSH transport through a stock Sub2API forwarder and Native Wo
         expect(calls[1]?.id).toBe(`${call?.id}_2`)
         expect(results[1]?.data.message).toMatchObject({ toolCallId: calls[1]?.id, content: [{ type: 'text', text: '43' }], isError: false })
       }
-      if (overlap) {
+      if (observesStatus) {
         expect(assistants[0]?.data.message.content.some(block => block.type === 'reasoning'
           && block.text.includes('[Native Harness 状态]'))).toBe(true)
       }
-      expect(assistants.at(-1)?.data.message.content.filter(block => !overlap || block.type !== 'reasoning'))
+      expect(assistants.at(-1)?.data.message.content.filter(block => !observesStatus || block.type !== 'reasoning'))
         .toEqual([{ type: 'text', text: '42' }])
       const directlyAdvertisedTool = process.env.NATIVE_SDK_EAGER_TOOL_FIXTURE === '1'
       expect(assistants.map(event => event.data.usage)).toEqual([

@@ -23,7 +23,8 @@ from .workbuddy_tool_contract import (PARENT_FIELD, TOOLS_FIELD, TOOL_ERRORS, TO
 
 MAX_OBSERVATION_WAIT_SECONDS = 7200
 STREAM_HEARTBEAT_SECONDS = 15
-DSH_PROGRESS_SECONDS = 60
+DSH_FIRST_PROGRESS_SECONDS = 5
+DSH_PROGRESS_SECONDS = 20
 
 
 def normalize_provider_request(payload, *, workbuddy_chat=False, workbuddy_client_tools=False):
@@ -247,7 +248,7 @@ class OpenAIProvider:
             # Reserve the final error flush inside, never beyond, the budget.
             observe_deadline = deadline - min(.05, self.wait_seconds / 2)
             include_usage = payload.get('stream_options', {}).get('include_usage', False)
-            return 200, EventStream(self._stream(task, context, observe_deadline, include_usage, dsh_progress),
+            return 200, EventStream(self._stream(task, context, observe_deadline, include_usage, dsh_progress, request_id),
                                     deadline, self._stream_receipt(request_id, context[4])), {}
         try:
             while True:
@@ -334,24 +335,31 @@ class OpenAIProvider:
             raise ChannelError(code, 409, accepted=True)
         time.sleep(min(self.poll_seconds, remaining))
 
-    def _stream(self, task, context, deadline, include_usage=False, dsh_progress=False):
+    def _stream(self, task, context, deadline, include_usage=False, dsh_progress=False, request_id=None):
         bridge, identity, request_digest, frozen_binding, task_id = context
         client_tools = TOOLS_FIELD in task['request']['client_request']
         cursor, sent_parts, sent_length, sent_bytes = 0, [], 0, 0
-        last_heartbeat = last_progress = time.monotonic()
+        last_heartbeat = time.monotonic()
+        next_progress = last_heartbeat + DSH_FIRST_PROGRESS_SECONDS
+        progress_written = False
 
         def heartbeat():
-            nonlocal last_heartbeat, last_progress
+            nonlocal last_heartbeat, next_progress, progress_written
             now = time.monotonic()
-            # DSH watches parsed completion events, so SSE comments alone cannot
-            # keep an accepted stream open while WorkBuddy is silent.
-            if dsh_progress and now - last_progress >= DSH_PROGRESS_SECONDS:
-                last_heartbeat = last_progress = now
-                return chunk({"reasoning_content": DSH_WAIT_STATUS + "\n"})
-            if now - last_heartbeat < STREAM_HEARTBEAT_SECONDS:
-                return None
-            last_heartbeat = now
-            return b": observing\n\n"
+            # A large-request gateway may hold headers, the role and comments
+            # until the first semantic chunk. Send the first DSH status early.
+            if dsh_progress and now >= next_progress:
+                last_heartbeat = now
+                next_progress = now + DSH_PROGRESS_SECONDS
+                yield chunk({"reasoning_content": DSH_WAIT_STATUS + "\n"})
+                # The HTTP writer resumes after the frame was written and flushed.
+                if not progress_written:
+                    progress_written = True
+                    if request_id is not None:
+                        _observe_provider("dsh_progress_written", request_id, task_id=task_id)
+            elif now - last_heartbeat >= STREAM_HEARTBEAT_SECONDS:
+                last_heartbeat = now
+                yield b": observing\n\n"
 
         base_chunk = {"id": "chatcmpl-" + task_id, "object": "chat.completion.chunk",
                       "created": task["created"], "model": task["request"]["binding"]["model_alias"]}
@@ -381,7 +389,8 @@ class OpenAIProvider:
         try:
             self._check(task, context)
             yield chunk({"role": "assistant"})
-            last_heartbeat = last_progress = time.monotonic()
+            last_heartbeat = time.monotonic()
+            next_progress = last_heartbeat + DSH_FIRST_PROGRESS_SECONDS
             while True:
                 if task.get("result") or task.get("result_expired"):
                     final = completion(task)
@@ -392,24 +401,21 @@ class OpenAIProvider:
                             request_digest, frozen_binding, bridge, cursor))
                     except _SourceBusy:
                         self._pause(task, deadline)
-                        frame = heartbeat()
-                        if frame:
-                            yield frame
+                        yield from heartbeat()
                         continue
                     final = None
                     for event in page["events"]:
                         kind, data = event["type"], event["data"]
                         if (client_tools and kind in ("text_snapshot", "text_delta")
                                 and data.get("client_visible") is not True):
-                            frame = heartbeat()
-                            if frame:
-                                yield frame
+                            yield from heartbeat()
                             continue
                         if kind == "text_snapshot":
                             delta = suffix(data["text"])
                             if delta:
                                 yield chunk({"content": delta})
-                                last_heartbeat = last_progress = time.monotonic()
+                                last_heartbeat = time.monotonic()
+                                next_progress = last_heartbeat + DSH_PROGRESS_SECONDS
                         elif kind == "text_delta":
                             size = len(data["text"].encode("utf-8"))
                             if sent_bytes + size > MAX_RESULT_BYTES:
@@ -418,15 +424,14 @@ class OpenAIProvider:
                             sent_length += len(data["text"])
                             sent_bytes += size
                             yield chunk({"content": data["text"]})
-                            last_heartbeat = last_progress = time.monotonic()
+                            last_heartbeat = time.monotonic()
+                            next_progress = last_heartbeat + DSH_PROGRESS_SECONDS
                         elif kind == "completion":
                             final = data
                         elif kind == "task_error":
                             raise ChannelError(data["code"], data["status"], accepted=True, reason=data.get('reason'))
                         else:
-                            frame = heartbeat()
-                            if frame:
-                                yield frame
+                            yield from heartbeat()
                     cursor = page["next_cursor"]
                     if final is None and page["has_more"]:
                         if time.monotonic() >= deadline:
@@ -448,9 +453,7 @@ class OpenAIProvider:
                     yield b"data: [DONE]\n\n"
                     return
                 self._pause(task, deadline)
-                frame = heartbeat()
-                if frame:
-                    yield frame
+                yield from heartbeat()
                 # Refresh liveness and validate the same task. Durable event
                 # pages still own the sequence; no subsequent call can submit.
                 try:

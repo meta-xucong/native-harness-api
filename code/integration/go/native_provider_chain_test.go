@@ -179,13 +179,23 @@ func TestNativeWorkBuddyDSH(t *testing.T) {
     }
     clientTools := os.Getenv("NATIVE_DSH_CLIENT_TOOLS") == "1"
     serial := os.Getenv("NATIVE_DSH_SERIAL_TOOL_FIXTURE") == "1"
+    largeRound := os.Getenv("NATIVE_DSH_LARGE_ROUND")
+    if largeRound != "" {
+        require.GreaterOrEqual(t, len(upstream.seen[2]), openAISilentRefusalMinRequestBodyBytes)
+        t.Logf("large DSH request exercised the stock %d-byte response gate", openAISilentRefusalMinRequestBodyBytes)
+    }
+    if largeRound == "baseline" {
+        require.Len(t, upstream.seen, 3, "timed out before a tool continuation or retry")
+        require.Len(t, streams, 3)
+        return
+    }
     final := 3
     if serial { final++ }
     if clientTools {
         require.Len(t, upstream.seen, final+2)
         require.Len(t, streams, final+2)
         require.True(t, streams[2].done(), "first tool call SSE must end with [DONE]")
-        if overlap {
+        if overlap || largeRound == "fixed" {
             require.GreaterOrEqual(t, strings.Count(streams[2].wire.String(), `"reasoning_content"`), 2)
             require.Regexp(t, `^[0-9a-f]{32}$`, streams[2].result.RequestID)
         }
